@@ -1,0 +1,40 @@
+name: Build Windows 7 Native Exe
+
+# 免运行时版本（QuickJS + Win32，单 exe，无 Electron / Node / WebView2）
+on:
+  workflow_dispatch:
+
+jobs:
+  build-native:
+    name: 🪟 Build Win7 x86 / x64
+    runs-on: windows-latest
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 18
+
+      - name: Install npm dependencies
+        run: |
+          if (Test-Path package-lock.json) { Remove-Item package-lock.json }
+          npm install
+
+      - name: Install Zig (交叉编译工具链)
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      # 1) 打包 JS 引擎 -> C 头文件   2) zig cc 交叉编译 x86 / x64
+      - name: Build engine + exe
+        run: |
+          node scripts/build-native.mjs
+          node scripts/build-native.mjs --build
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Obfuscator-GUI-Win7
+          path: native/build/*.exe

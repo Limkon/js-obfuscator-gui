@@ -1,0 +1,7 @@
+node_modules/
+dist/
+native/build/
+native/engine/engine_js_g.h
+native/engine/engine.js
+*.o
+*.obj
