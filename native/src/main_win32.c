@@ -638,7 +638,7 @@ static void place(HWND h, int x, int y, int w, int ht) {
 static void do_layout(int W, int H) {
     int pad = SC(10);
     int logH = SC(140);
-    int cfgH = SC(258);
+    int cfgH = SC(272);
     int logY, cfgY, tabH, tabY;
     RECT rc;
     int pw, ph;
@@ -669,8 +669,8 @@ static void do_layout(int W, int H) {
     place(g_stStatus, SC(136), ph + SC(11), SC(240), SC(20));
     place(g_stSizes, SC(380), ph + SC(11), pw - SC(388), SC(20));
 
-    place(g_btnPick, pw / 2 - SC(90), ph / 2 - SC(50), SC(180), SC(34));
-    place(g_stFile, SC(10), ph / 2 + SC(2), pw - SC(20), SC(40));
+    place(g_btnPick, pw / 2 - SC(90), ph / 2 - SC(56), SC(180), SC(34));
+    place(g_stFile, SC(10), ph / 2 - SC(14), pw - SC(20), SC(40));
 
     place(g_edResult, 0, 0, pw, ph);
     place(g_btnCopy, pw - SC(96), SC(6), SC(88), SC(24));
@@ -681,7 +681,7 @@ static void do_layout(int W, int H) {
         int c1 = pad;
         int c2 = pad * 2 + colW;
         int y = cfgY + SC(20);
-        int rowH = SC(23);
+        int rowH = SC(24);
         int i = 0;
 
         place(g_chkAst, c1, y + rowH * i++, colW, SC(20));
@@ -863,12 +863,12 @@ static void create_controls(void) {
     int i;
     const wchar_t *tabNames[3] = {L"粘贴 JavaScript 代码", L"选择 JavaScript 文件", L"加密结果"};
 
-    g_fontUi = CreateFontW(-SC(13), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+    g_fontUi = CreateFontW(-SC(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                            CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-    g_fontBold = CreateFontW(-SC(13), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+    g_fontBold = CreateFontW(-SC(12), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                              CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-    g_fontCode = CreateFontW(-SC(13), 0, 0, 0, FW_NORMAL, 0, 0, 0, GB2312_CHARSET, 0, 0,
-                             CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
+    g_fontCode = CreateFontW(-SC(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, GB2312_CHARSET, 0, 0,
+                             CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
     g_brLog = CreateSolidBrush(RGB(28, 28, 28));
 
     g_lblConfig = mk(L"STATIC", L"高级参数配置", SS_LEFT, 0, CTRL_LBL_CONFIG, g_hwnd);
@@ -1018,11 +1018,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_APP_LOG: {
             wchar_t *text = (wchar_t *)lp;
-            int len = GetWindowTextLengthW(g_log);
-            SendMessageW(g_log, EM_SETSEL, (WPARAM)len, (LPARAM)len);
-            SendMessageW(g_log, EM_REPLACESEL, FALSE, (LPARAM)text);
-            SendMessageW(g_log, EM_REPLACESEL, FALSE, (LPARAM)L"\r\n");
-            SendMessageW(g_log, EM_SCROLL, SB_BOTTOM, 0);
+            int total = GetWindowTextLengthW(g_log);
+            int add = (int)wcslen(text) + 2;
+            wchar_t *merged = (wchar_t *)malloc(((size_t)total + add + 1) * sizeof(wchar_t));
+            if (merged) {
+                GetWindowTextW(g_log, merged, total + 1);
+                lstrcatW(merged, text);
+                lstrcatW(merged, L"\r\n");
+                /* 日志太长时截掉前半段，避免 EDIT 控件越来越慢 */
+                if ((int)wcslen(merged) > 200000) {
+                    wchar_t *tail = merged + wcslen(merged) - 120000;
+                    while (*tail && *tail != L'\n') tail++;
+                    if (*tail) tail++;
+                    SetWindowTextW(g_log, tail);
+                } else {
+                    SetWindowTextW(g_log, merged);
+                }
+                free(merged);
+            }
+            SendMessageW(g_log, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
+            SendMessageW(g_log, EM_SCROLLCARET, 0, 0);
             free(text);
             return 0;
         }
