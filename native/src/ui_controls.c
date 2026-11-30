@@ -1,0 +1,727 @@
+/* ------------------------------------------------------------------
+ * ui_controls.c —— 自绘控件实现
+ *
+ * 每个控件都是一块子窗口，WM_PAINT 全部自己画：
+ *   · 圆角卡片 / 1px 细边框 / 悬停高亮 / 按下位移
+ *   · 复选框是 14x14 的圆角方块 + 勾
+ *   · 下拉框点击后弹出无边框列表（自绘）
+ *   · 多行编辑框承载真实 EDIT 子控件，但去掉 3D 边框，改由父级画边框
+ * ------------------------------------------------------------------ */
+#define _WIN32_WINNT 0x0601
+#include "ui_controls.h"
+#include "ui_draw.h"
+#include <windowsx.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+#define UIC_CLASS L"ObfUiControl"
+#define UIC_POPUP_CLASS L"ObfUiPopup"
+
+static LRESULT CALLBACK PopupProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+
+typedef struct UiControl {
+    int kind;
+    int id;
+    int style;
+    int dpi;
+    int hover, pressed, checked, focused;
+    int sel;                 /* combo 当前项 */
+    wchar_t text[512];       /* 按钮/复选框文字、单行编辑内容 */
+    wchar_t cue[128];
+    int multiline;
+    HWND child;              /* 多行编辑框内部的真实 EDIT */
+    wchar_t **items;
+    int itemCount;
+    /* 日志环形缓冲 */
+    wchar_t *logBuf;
+    int logLen, logCap;
+    int *logTones;
+    int logToneCap;
+    int cellH, cellW;
+    COLORREF bg;
+} UiControl;
+
+static HFONT g_fontUi, g_fontBold, g_fontCode;
+static int g_dpi = 96;
+static int S(int v) { return MulDiv(v, g_dpi, 96); }
+
+void ui_set_bg(HWND h, COLORREF bg) {
+    UiControl *c = (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (c) {
+        c->bg = bg;
+        InvalidateRect(h, NULL, FALSE);
+    }
+}
+
+void ui_set_fonts(HFONT fontUi, HFONT fontBold, HFONT fontCode) {
+    g_fontUi = fontUi;
+    g_fontBold = fontBold;
+    g_fontCode = fontCode;
+}
+
+void ui_set_scale(int dpi) {
+    g_dpi = dpi < 96 ? 96 : dpi;
+}
+
+/* ================================================================== */
+/* 日志缓冲（纯数据，绘制时按行画）                                    */
+/* ================================================================== */
+static void log_reset(UiControl *c) {
+    c->logLen = 0;
+    if (c->logCap < 4096) {
+        c->logCap = 65536;
+        c->logBuf = (wchar_t *)realloc(c->logBuf, (size_t)c->logCap * sizeof(wchar_t));
+        c->logToneCap = 4096;
+        c->logTones = (int *)realloc(c->logTones, (size_t)c->logToneCap * sizeof(int));
+    }
+    c->logBuf[0] = 0;
+}
+
+static void log_ensure(UiControl *c, int need) {
+    if (c->logCap == 0) log_reset(c);
+    if (c->logLen + need + 2 > c->logCap) {
+        int newCap = (c->logLen + need + 2) * 2;
+        c->logCap = newCap;
+        c->logBuf = (wchar_t *)realloc(c->logBuf, (size_t)c->logCap * sizeof(wchar_t));
+    }
+    /* 行数过多时丢掉前 1/3，防止越来越慢 */
+    if (c->logLen > 120000) {
+        int keep = c->logLen - 80000;
+        int k = 0;
+        while (k < keep && c->logBuf[k] != L'\n') k++;
+        if (k < keep) k++;
+        memmove(c->logBuf, c->logBuf + k, (size_t)(c->logLen - k + 1) * sizeof(wchar_t));
+        c->logLen -= k;
+    }
+}
+
+static void log_append(UiControl *c, const wchar_t *line, int tone) {
+    int n = (int)wcslen(line);
+    log_ensure(c, n + 2);
+    memcpy(c->logBuf + c->logLen, line, (size_t)n * sizeof(wchar_t));
+    c->logLen += n;
+    c->logBuf[c->logLen++] = L'\n';
+    c->logBuf[c->logLen] = 0;
+    if (c->logTones && c->logToneCap > 0) {
+        /* 用行尾记录 tone，绘制时按顺序取 */
+        c->logTones[c->logToneCap - 1] = tone;
+    }
+}
+
+/* ================================================================== */
+/* 绘制                                                                */
+/* ================================================================== */
+static void draw_checkbox(HDC dc, UiControl *c, RECT rc) {
+    int box = S(14);
+    int x = rc.left + S(2);
+    int y = rc.top + (rc.bottom - rc.top - box) / 2;
+    RECT boxRc = {x, y, x + box, y + box};
+    COLORREF brd = c->hover ? CLR_PRIMARY_DARK : RGB(0xcc, 0xd3, 0xd9);
+    COLORREF fill = c->checked ? CLR_PRIMARY : RGB(0xff, 0xff, 0xff);
+    int textX;
+
+    ui_fill_round(dc, boxRc, S(3), fill, c->checked ? CLR_PRIMARY_DARK : brd);
+    if (c->checked) {
+        HPEN pen = CreatePen(PS_SOLID, S(2) > 1 ? S(2) : 1, RGB(0xff, 0xff, 0xff));
+        HGDIOBJ old = SelectObject(dc, pen);
+        MoveToEx(dc, x + S(3), y + box / 2, NULL);
+        LineTo(dc, x + S(6), y + box - S(4));
+        LineTo(dc, x + box - S(3), y + S(4));
+        SelectObject(dc, old);
+        DeleteObject(pen);
+    }
+    textX = x + box + S(8);
+    ui_text(dc, textX, rc.top + (rc.bottom - rc.top - S(16)) / 2, c->text,
+            c->hover ? CLR_TEXT_ACTIVE : CLR_TEXT, g_fontUi);
+}
+
+static void draw_button(HDC dc, UiControl *c, RECT rc) {
+    int primary = (c->style & UICBTN_PRIMARY) != 0;
+    COLORREF fill, brd, txt;
+    RECT r = rc;
+    if (c->pressed) OffsetRect(&r, 0, S(1));
+
+
+    if (primary) {
+        fill = c->hover ? CLR_PRIMARY_DARK : CLR_PRIMARY;
+        brd = c->hover ? CLR_TEXT_ACTIVE : CLR_PRIMARY_DARK;
+        txt = RGB(0xff, 0xff, 0xff);
+    } else {
+        fill = c->hover ? CLR_HOVER : CLR_PANEL;
+        brd = c->hover ? CLR_PRIMARY : CLR_BORDER;
+        txt = c->hover ? CLR_TEXT_ACTIVE : CLR_TEXT;
+    }
+    ui_fill_round(dc, r, S(4), fill, brd);
+    {
+        HGDIOBJ old = SelectObject(dc, g_fontBold);
+        SIZE sz;
+        GetTextExtentPoint32W(dc, c->text, (int)wcslen(c->text), &sz);
+        SelectObject(dc, old);
+        ui_text(dc, r.left + (r.right - r.left - sz.cx) / 2,
+                r.top + (r.bottom - r.top - sz.cy) / 2, c->text, txt, g_fontBold);
+    }
+}
+
+static void draw_edit(HDC dc, UiControl *c, RECT rc) {
+    RECT r = rc;
+    ui_fill_round(dc, r, S(4), c->focused ? RGB(0xfa, 0xfa, 0xfa) : CLR_PANEL,
+                  c->focused ? CLR_PRIMARY : CLR_BORDER);
+    if (c->child) {
+        /* 多行：真实 EDIT 子窗口负责滚动/选择，去掉边框只留我们画的圆角卡片 */
+        MoveWindow(c->child, r.left + S(10), r.top + S(8),
+                   r.right - r.left - S(20), r.bottom - r.top - S(16), TRUE);
+        return;
+    }
+    if (c->text[0] == 0) {
+        ui_text(dc, r.left + S(8), r.top + (r.bottom - r.top - S(17)) / 2, c->cue,
+                RGB(0xaa, 0xaa, 0xaa), g_fontUi);
+    } else {
+        ui_text(dc, r.left + S(8), r.top + (r.bottom - r.top - S(17)) / 2, c->text,
+                CLR_TEXT_DARK, g_fontUi);
+    }
+}
+
+static void draw_combo(HDC dc, UiControl *c, RECT rc) {
+    RECT r = rc;
+    ui_fill_round(dc, r, S(4), c->hover ? CLR_HOVER : CLR_PANEL,
+                  c->hover ? CLR_PRIMARY : CLR_BORDER);
+    if (c->itemCount > 0 && c->sel >= 0 && c->sel < c->itemCount) {
+        ui_text(dc, r.left + S(8), r.top + (r.bottom - r.top - S(17)) / 2,
+                c->items[c->sel], CLR_TEXT_DARK, g_fontUi);
+    }
+    {
+        int ax = r.right - S(18);
+        int ay = r.top + (r.bottom - r.top) / 2 - S(1);
+        POINT pts[3];
+        pts[0].x = ax;     pts[0].y = ay;
+        pts[1].x = ax + S(8); pts[1].y = ay;
+        pts[2].x = ax + S(4); pts[2].y = ay + S(5);
+        {
+            HBRUSH br = CreateSolidBrush(c->hover ? CLR_TEXT_ACTIVE : RGB(0x99, 0x99, 0x99));
+            HPEN pen = CreatePen(PS_NULL, 0, RGB(0, 0, 0));
+            HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+            Polygon(dc, pts, 3);
+            SelectObject(dc, ob);
+            SelectObject(dc, op);
+            DeleteObject(br);
+            DeleteObject(pen);
+        }
+    }
+}
+
+static void draw_log(HDC dc, UiControl *c, RECT rc) {
+    RECT r = rc;
+    HBRUSH br = CreateSolidBrush(CLR_LOG_BG);
+    FillRect(dc, &r, br);
+    DeleteObject(br);
+
+    /* 按行绘制（自下而上定位到最后一行） */
+    {
+        int lineH = c->cellH > 0 ? c->cellH : S(17);
+        int maxLines = (r.bottom - r.top - S(12)) / lineH;
+        int *starts;
+        int *ends;
+        int count = 0, cap = 256;
+        wchar_t *p;
+        int i, y;
+
+        if (c->logLen <= 0 || maxLines <= 0) return;
+        starts = (int *)malloc(sizeof(int) * cap);
+        ends = (int *)malloc(sizeof(int) * cap);
+        p = c->logBuf;
+        starts[count] = 0;
+        for (i = 0; i < c->logLen; i++) {
+            if (c->logBuf[i] == L'\n') {
+                ends[count] = i;
+                count++;
+                if (count >= cap) {
+                    cap *= 2;
+                    starts = (int *)realloc(starts, sizeof(int) * cap);
+                    ends = (int *)realloc(ends, sizeof(int) * cap);
+                }
+                starts[count] = i + 1;
+            }
+        }
+        if (starts[count] < c->logLen) {
+            ends[count] = c->logLen;
+            count++;
+        }
+        (void)p;
+
+        if (count > maxLines) {
+            i = count - maxLines;
+        } else {
+            i = 0;
+        }
+        y = r.top + S(6);
+        for (; i < count; i++) {
+            int len = ends[i] - starts[i];
+            if (len > 0) {
+                COLORREF col = CLR_LOG_TEXT;
+                if (c->logBuf[starts[i]] == L'[') {
+                    if (wcsstr(c->logBuf + starts[i], L"[错误]") ||
+                        wcsstr(c->logBuf + starts[i], L"!!!!")) col = CLR_LOG_ERR;
+                    else if (wcsstr(c->logBuf + starts[i], L"[警告]")) col = CLR_LOG_WARN;
+                    else if (wcsstr(c->logBuf + starts[i], L"[信息]") ||
+                             wcsstr(c->logBuf + starts[i], L"[成功]")) col = CLR_LOG_INFO;
+                }
+                if (wcsncmp(c->logBuf + starts[i], L">>>", 3) == 0) col = CLR_LOG_INFO;
+                ui_text_sel(dc, r.left + S(10), y, c->logBuf + starts[i], len, col, g_fontCode);
+            }
+            y += lineH;
+        }
+        free(starts);
+        free(ends);
+    }
+}
+
+static void paint_control(HWND h, UiControl *c) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    RECT rc;
+    HDC mem;
+    HBITMAP bmp, oldBmp;
+    GetClientRect(h, &rc);
+
+    /* 双缓冲，避免自绘闪烁 */
+    mem = CreateCompatibleDC(dc);
+    bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+    oldBmp = (HBITMAP)SelectObject(mem, bmp);
+
+    if (c->cellH == 0) {
+        HGDIOBJ old = SelectObject(mem, g_fontUi);
+        TEXTMETRICW tm;
+        GetTextMetricsW(mem, &tm);
+        c->cellH = tm.tmHeight + S(4);
+        SelectObject(mem, old);
+    }
+    {
+        HBRUSH bg = CreateSolidBrush(c->kind == UIC_LOG ? CLR_LOG_BG : c->bg);
+        FillRect(mem, &rc, bg);
+        DeleteObject(bg);
+    }
+
+    switch (c->kind) {
+        case UIC_CHECKBOX: draw_checkbox(mem, c, rc); break;
+        case UIC_BUTTON:   draw_button(mem, c, rc); break;
+        case UIC_EDIT:     draw_edit(mem, c, rc); break;
+        case UIC_COMBO:    draw_combo(mem, c, rc); break;
+        case UIC_LOG:      draw_log(mem, c, rc); break;
+    }
+
+    BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(h, &ps);
+}
+
+/* ================================================================== */
+/* 下拉弹出列表                                                        */
+/* ================================================================== */
+typedef struct {
+    HWND owner;   /* 组合框控件本身 */
+    HWND popup;   /* 弹出窗口 */
+    UiControl *ctl;
+    int sel, hover, itemH;
+} PopupState;
+
+static PopupState *g_popup = NULL;
+
+static void popup_paint(HWND h, PopupState *ps) {
+    PAINTSTRUCT p;
+    HDC dc = BeginPaint(h, &p);
+    RECT rc;
+    int i, y;
+    GetClientRect(h, &rc);
+    {
+        HBRUSH bg = CreateSolidBrush(CLR_PANEL);
+        FillRect(dc, &rc, bg);
+        DeleteObject(bg);
+    }
+    {
+        HBRUSH br = CreateSolidBrush(CLR_BORDER);
+        FrameRect(dc, &rc, br);
+        DeleteObject(br);
+    }
+    y = 1;
+    for (i = 0; i < ps->ctl->itemCount; i++) {
+        RECT row = {1, y, rc.right - 1, y + ps->itemH};
+        if (i == ps->hover) {
+            HBRUSH br = CreateSolidBrush(CLR_HOVER);
+            FillRect(dc, &row, br);
+            DeleteObject(br);
+        }
+        ui_text(dc, S(10), y + (ps->itemH - S(17)) / 2, ps->ctl->items[i],
+                i == ps->sel ? CLR_TEXT_ACTIVE : CLR_TEXT_DARK, g_fontUi);
+        y += ps->itemH;
+    }
+    EndPaint(h, &p);
+}
+
+static LRESULT CALLBACK PopupProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    PopupState *ps = (PopupState *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    switch (msg) {
+        case WM_MOUSEMOVE: {
+            int y = GET_Y_LPARAM(lp);
+            int idx = (y - 1) / (ps ? ps->itemH : 20);
+            if (ps && idx >= 0 && idx < ps->ctl->itemCount && idx != ps->hover) {
+                ps->hover = idx;
+                InvalidateRect(h, NULL, FALSE);
+            }
+            {
+                TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, h, 0};
+                TrackMouseEvent(&tme);
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (ps) { ps->hover = -1; InvalidateRect(h, NULL, FALSE); }
+            return 0;
+        case WM_LBUTTONDOWN:
+            if (ps) {
+                int idx = (GET_Y_LPARAM(lp) - 1) / ps->itemH;
+                if (idx >= 0 && idx < ps->ctl->itemCount) {
+                    ps->ctl->sel = idx;
+                    InvalidateRect(ps->owner, NULL, TRUE);
+                    SendMessageW(GetParent(ps->owner), WM_COMMAND,
+                                 MAKEWPARAM(ps->ctl->id, CBN_SELCHANGE), (LPARAM)ps->owner);
+                }
+                DestroyWindow(h);
+            }
+            return 0;
+        case WM_KILLFOCUS:
+            DestroyWindow(h);
+            return 0;
+        case WM_PAINT:
+            if (ps) popup_paint(h, ps);
+            return 0;
+        case WM_DESTROY:
+            if (ps) {
+                ps->ctl->pressed = 0;
+                InvalidateRect(ps->owner, NULL, TRUE);
+                free(ps);
+            }
+            g_popup = NULL;
+            return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void open_combo_popup(HWND owner, UiControl *c) {
+    RECT rc, wr;
+    HWND pop;
+    PopupState *ps;
+    int itemH = S(26);
+    int h;
+    if (g_popup) DestroyWindow(g_popup->popup);
+
+    GetWindowRect(owner, &rc);
+    GetClientRect(owner, &wr);
+    (void)wr;
+    h = c->itemCount * itemH + 2;
+
+    pop = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, UIC_POPUP_CLASS, L"",
+                          WS_POPUP | WS_BORDER, rc.left, rc.bottom,
+                          rc.right - rc.left, h, owner, NULL, GetModuleHandleW(NULL), NULL);
+    {
+        PopupState *tmp = (PopupState *)calloc(1, sizeof(PopupState));
+        tmp->owner = owner;
+        tmp->popup = pop;
+        tmp->ctl = c;
+        tmp->sel = c->sel;
+        tmp->hover = c->sel;
+        tmp->itemH = itemH;
+        ps = tmp;
+    }
+    SetWindowLongPtrW(pop, GWLP_USERDATA, (LONG_PTR)ps);
+    g_popup = ps;
+    ShowWindow(pop, SW_SHOWNA);
+    SetFocus(pop);
+    InvalidateRect(pop, NULL, TRUE);
+}
+
+/* ================================================================== */
+/* 窗口过程                                                            */
+/* ================================================================== */
+static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    UiControl *c = (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
+
+    switch (msg) {
+        case WM_NCCREATE: {
+            CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
+            c = (UiControl *)cs->lpCreateParams;
+            SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)c);
+            return TRUE;
+        }
+        case WM_PAINT:
+            if (c) paint_control(h, c);
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_MOUSEMOVE: {
+            if (c && !c->hover) {
+                c->hover = 1;
+                InvalidateRect(h, NULL, FALSE);
+                {
+                    TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, h, 0};
+                    TrackMouseEvent(&tme);
+                }
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (c) { c->hover = 0; c->pressed = 0; InvalidateRect(h, NULL, FALSE); }
+            return 0;
+        case WM_LBUTTONDOWN:
+            if (c) {
+                SetFocus(h);
+                if (c->kind == UIC_BUTTON || c->kind == UIC_CHECKBOX) {
+                    c->pressed = 1;
+                    InvalidateRect(h, NULL, FALSE);
+                } else if (c->kind == UIC_COMBO) {
+                    c->pressed = 1;
+                    open_combo_popup(h, c);
+                } else if (c->kind == UIC_EDIT && !c->child) {
+                    SetFocus(h);
+                }
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            if (c) {
+                int was = c->pressed;
+                RECT rc;
+                POINT pt;
+                GetClientRect(h, &rc);
+                pt.x = GET_X_LPARAM(lp);
+                pt.y = GET_Y_LPARAM(lp);
+                c->pressed = 0;
+                InvalidateRect(h, NULL, FALSE);
+                if (was && PtInRect(&rc, pt)) {
+                    if (c->kind == UIC_CHECKBOX) {
+                        c->checked = !c->checked;
+                        InvalidateRect(h, NULL, FALSE);
+                    }
+                    SendMessageW(GetParent(h), WM_COMMAND,
+                                 MAKEWPARAM(c->id, BN_CLICKED), (LPARAM)h);
+                }
+            }
+            return 0;
+        case WM_CHAR:
+            if (c && c->kind == UIC_EDIT && !c->child) {
+                int n = (int)wcslen(c->text);
+                if (wp == VK_BACK) {
+                    if (n > 0) c->text[n - 1] = 0;
+                } else if (wp == VK_RETURN) {
+                    SendMessageW(GetParent(h), WM_COMMAND, MAKEWPARAM(c->id, 0), (LPARAM)h);
+                } else if (wp >= 32 && n < 500) {
+                    c->text[n] = (wchar_t)wp;
+                    c->text[n + 1] = 0;
+                }
+                InvalidateRect(h, NULL, FALSE);
+            }
+            return 0;
+        case WM_KEYDOWN:
+            if (c && c->kind == UIC_EDIT && !c->child) {
+                if (wp == VK_BACK) {
+                    int n = (int)wcslen(c->text);
+                    if (n > 0) c->text[n - 1] = 0;
+                    InvalidateRect(h, NULL, FALSE);
+                    return 0;
+                }
+            }
+            return 0;
+        case WM_LBUTTONDBLCLK:
+            return 0;
+        case WM_SETFOCUS:
+            if (c) {
+                c->focused = 1;
+                InvalidateRect(h, NULL, FALSE);
+                if (c->child) SetFocus(c->child);
+            }
+            return 0;
+        case WM_KILLFOCUS:
+            if (c) {
+                c->focused = 0;
+                InvalidateRect(h, NULL, FALSE);
+            }
+            return 0;
+        case WM_COMMAND:
+            /* 内部多行编辑框把 EN_CHANGE 转给宿主控件，再转发给窗口 */
+            if (c && c->child && (HWND)lp == c->child) {
+                SendMessageW(GetParent(h), WM_COMMAND, MAKEWPARAM(c->id, HIWORD(wp)), (LPARAM)h);
+                return 0;
+            }
+            break;
+
+        /* ------- 对外消息 ------- */
+        case UICM_SETTEXT:
+            if (c) {
+                lstrcpynW(c->text, (const wchar_t *)lp, 500);
+                InvalidateRect(h, NULL, FALSE);
+                if (c->child) SetWindowTextW(c->child, c->text);
+            }
+            return 1;
+        case UICM_GETTEXT:
+            if (c) return (LRESULT)_wcsdup(c->text);
+            return 0;
+        case UICM_SETCHECK:
+            if (c) { c->checked = (int)wp ? 1 : 0; InvalidateRect(h, NULL, FALSE); }
+            return 1;
+        case UICM_GETCHECK:
+            return c ? c->checked : 0;
+        case UICM_APPENDLOG:
+            if (c) {
+                int n = (int)wcslen((const wchar_t *)lp);
+                log_append(c, (const wchar_t *)lp, (int)wp);
+                (void)n;
+                InvalidateRect(h, NULL, FALSE);
+            }
+            return 1;
+        case UICM_SETCURSEL:
+            if (c) { c->sel = (int)wp; InvalidateRect(h, NULL, FALSE); }
+            return 1;
+        case UICM_GETCURSEL:
+            return c ? c->sel : 0;
+        case UICM_SETITEMS: {
+            if (c) {
+                int i;
+                for (i = 0; i < c->itemCount; i++) free(c->items[i]);
+                free(c->items);
+                c->items = (wchar_t **)lp;
+                c->itemCount = (int)wp;
+                if (c->sel >= c->itemCount) c->sel = 0;
+                InvalidateRect(h, NULL, FALSE);
+            }
+            return 1;
+        }
+        case WM_ENABLE:
+            if (c) InvalidateRect(h, NULL, FALSE);
+            return 0;
+        case WM_SETCURSOR:
+            if (c && (c->kind == UIC_BUTTON || c->kind == UIC_CHECKBOX || c->kind == UIC_COMBO)) {
+                SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_HAND));
+                return TRUE;
+            }
+            break;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void ensure_class(void) {
+    static int done = 0;
+    WNDCLASSEXW wc;
+    if (done) return;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = UiProc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wc.hbrBackground = NULL;
+    wc.lpszClassName = UIC_CLASS;
+    RegisterClassExW(&wc);
+
+    wc.lpfnWndProc = PopupProc;
+    wc.lpszClassName = UIC_POPUP_CLASS;
+    RegisterClassExW(&wc);
+    done = 1;
+}
+
+static HWND create(int kind, HWND parent, int id, const wchar_t *text) {
+    UiControl *c;
+    HWND h;
+    ensure_class();
+    c = (UiControl *)calloc(1, sizeof(UiControl));
+    c->kind = kind;
+    c->id = id;
+    c->dpi = g_dpi;
+    c->sel = 0;
+    c->bg = CLR_BG;
+    if (text) lstrcpynW(c->text, text, 500);
+
+    h = CreateWindowExW(0, UIC_CLASS, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+                        0, 0, 100, 24, parent, (HMENU)(INT_PTR)id,
+                        GetModuleHandleW(NULL), c);
+    return h;
+}
+
+HWND ui_button(HWND parent, int id, const wchar_t *text, int style) {
+    HWND h = create(UIC_BUTTON, parent, id, text);
+    UiControl *c = (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    c->style = style;
+    return h;
+}
+
+HWND ui_checkbox(HWND parent, int id, const wchar_t *text) {
+    return create(UIC_CHECKBOX, parent, id, text);
+}
+
+HWND ui_edit(HWND parent, int id, int multiline, const wchar_t *cue) {
+    HWND h = create(UIC_EDIT, parent, id, L"");
+    UiControl *c = (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    c->multiline = multiline;
+    if (cue) lstrcpynW(c->cue, cue, 120);
+    if (multiline) {
+        c->child = CreateWindowExW(0, L"EDIT", L"",
+                                   WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE |
+                                       ES_AUTOVSCROLL | ES_WANTRETURN,
+                                   0, 0, 10, 10, h, (HMENU)(INT_PTR)(id + 9000),
+                                   GetModuleHandleW(NULL), NULL);
+        SendMessageW(c->child, WM_SETFONT, (WPARAM)g_fontCode, TRUE);
+        SendMessageW(c->child, EM_SETLIMITTEXT, 0x7FFFFFF0, 0);
+        SendMessageW(c->child, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                     MAKELPARAM(S(4), S(4)));
+    }
+    return h;
+}
+
+HWND ui_combo(HWND parent, int id, const wchar_t *const *items, int count) {
+    HWND h;
+    UiControl *c;
+    int i;
+    h = create(UIC_COMBO, parent, id, L"");
+    c = (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    c->items = (wchar_t **)calloc(count, sizeof(wchar_t *));
+    for (i = 0; i < count; i++) c->items[i] = _wcsdup(items[i]);
+    c->itemCount = count;
+    c->sel = 0;
+    return h;
+}
+
+HWND ui_log(HWND parent, int id) {
+    HWND h = create(UIC_LOG, parent, id, L"");
+    return h;
+}
+
+/* ================================================================== */
+/* 便捷封装                                                            */
+/* ================================================================== */
+void uic_set_text(HWND h, const wchar_t *text) {
+    SendMessageW(h, UICM_SETTEXT, 0, (LPARAM)text);
+}
+
+wchar_t *uic_get_text(HWND h, int *len) {
+    wchar_t *s;
+    UiControl *c = (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (c && c->child) {
+        int n = GetWindowTextLengthW(c->child);
+        s = (wchar_t *)malloc(((size_t)n + 1) * sizeof(wchar_t));
+        GetWindowTextW(c->child, s, n + 1);
+    } else {
+        s = _wcsdup(c ? c->text : L"");
+    }
+    if (len) *len = (int)wcslen(s);
+    return s;
+}
+
+void uic_append_log(HWND h, const wchar_t *line, int tone) {
+    SendMessageW(h, UICM_APPENDLOG, (WPARAM)tone, (LPARAM)line);
+}
+
+int uic_checked(HWND h) { return (int)SendMessageW(h, UICM_GETCHECK, 0, 0); }
+void uic_check(HWND h, int on) { SendMessageW(h, UICM_SETCHECK, (WPARAM)(on ? 1 : 0), 0); }
+int uic_sel(HWND h) { return (int)SendMessageW(h, UICM_GETCURSEL, 0, 0); }
+void uic_sel_set(HWND h, int i) { SendMessageW(h, UICM_SETCURSEL, (WPARAM)i, 0); }
+void uic_enable(HWND h, int on) { EnableWindow(h, on ? TRUE : FALSE); }

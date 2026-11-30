@@ -108,10 +108,12 @@ function toCArray(buf, name) {
     for (const b of slice) line += b + ',';
     parts.push(line);
   }
-  return `static const unsigned char ${name}[] = {\n${parts.join('\n')}\n};\nstatic const unsigned int ${name}_len = ${buf.length}u;\n`;
+  return `static const unsigned char ${name}[] = {\n${parts.join('\n')}\n};\nstatic const unsigned int ${name}_len = ${buf.length - 1}u; /* 末尾的 0 不计入 */\n`;
 }
 
-const engineBuf = Buffer.from(engineJs, 'utf8');
+/* 末尾必须补一个 NUL：QuickJS 的 next_token 会向前多看 1 个字节，
+   没有终止符就会读越界（表现为随机的 "xxx is not defined"）。 */
+const engineBuf = Buffer.concat([Buffer.from(engineJs, 'utf8'), Buffer.from([0])]);
 const header = `/* 由 scripts/build-native.mjs 自动生成，请勿手工编辑 */
 #ifndef ENGINE_JS_G_H
 #define ENGINE_JS_G_H
@@ -127,9 +129,12 @@ console.log(`[engine] 已写出 native/engine/engine_js_g.h (${(engineBuf.length
 
 const zig = process.env.ZIG || 'zig';
 const sources = [
-  path.join(nativeDir, 'src', 'main_win32.c'),
-  path.join(nativeDir, 'res', 'app.rc'), /* 图标 + manifest（Win7 高分屏 / 视觉样式） */
-  path.join(nativeDir, 'quickjs-amalgam.c')
+  path.join(nativeDir, 'src', 'main_win32.c'), /* 界面 */
+  path.join(nativeDir, 'src', 'ui_controls.c'), /* 自绘控件 */
+  path.join(nativeDir, 'src', 'ui_draw.c'),     /* GDI 绘制辅助 */
+  path.join(nativeDir, 'src', 'obf_core.c'),    /* 引擎宿主 */
+  path.join(nativeDir, 'res', 'app.rc'),        /* 图标 + manifest */
+  path.join(nativeDir, 'quickjs-amalgam.c')     /* QuickJS */
 ];
 const commonFlags = [
   '-O2',
@@ -145,8 +150,11 @@ function compile(target, outfile) {
   execFileSync(
     zig,
     ['cc', '-target', target, ...commonFlags, '-o', outfile, ...sources, '-static',
+      /* -Wl,--subsystem,windows 必须显式传：否则 zig 会按 GCC 默认产出控制台程序，
+         运行时后面就会挂一个黑色 cmd 窗口 */
+      '-Wl,--subsystem,windows', '-Wl,--gc-sections',
       '-lmingw32', '-lgdi32', '-luser32', '-lcomdlg32', '-lcomctl32', '-lole32', '-lshell32',
-      '-ladvapi32', '-mwindows'],
+      '-ladvapi32'],
     { stdio: 'inherit' }
   );
   const size = fs.statSync(outfile).size;
@@ -159,9 +167,12 @@ if (doBuild) {
 }
 
 if (doRun) {
-  execFileSync('cc', ['-O2', '-w', '-I', path.join(nativeDir, 'include'), '-I', path.join(nativeDir, 'src'),
-    '-I', path.join(nativeDir, 'engine'), '-I', path.join(nativeDir, 'res'),
+  /* 引擎宿主是纯 C + QuickJS，同一个 obf_core.c 也能在开发机上编译，
+     用来做“改界面后引擎没坏”的回归自测。 */
+  execFileSync('cc', ['-O2', '-w', '-DSTANDALONE_CLI=1',
+    '-I', path.join(nativeDir, 'include'), '-I', path.join(nativeDir, 'src'), '-I', path.join(nativeDir, 'engine'),
     '-o', path.join(outDir, 'obf-cli'), path.join(nativeDir, 'src', 'main_cli.c'),
-    path.join(nativeDir, 'quickjs-amalgam.c'), '-lm', '-lpthread'], { stdio: 'inherit' });
-  console.log('[cc] Linux CLI 自测版已生成: native/build/obf-cli');
+    path.join(nativeDir, 'src', 'obf_core.c'), path.join(nativeDir, 'quickjs-amalgam.c'),
+    '-lm', '-lpthread'], { stdio: 'inherit' });
+  console.log('[cc] 本机 CLI 自测版已生成: native/build/obf-cli');
 }

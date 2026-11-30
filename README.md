@@ -28,6 +28,14 @@ npm run build:win7          # 生成 x86 + x64 单文件 exe（需要 zig 在 PA
 因此在 Windows / Linux / macOS 上都能产出 Windows 程序。CI 见
 `.github/workflows/Build-Win7-Native.yml`（手动触发，产物在 Actions 的 Artifacts 里）。
 
+## v2 界面（自绘，跟随原版 index.html 的视觉）
+
+* 全部控件 GDI 手绘：白色圆角卡片、#e1e4e8 细边框、绿色主色 #8ccf98，
+  复选框、下拉框、Tab 都是自绘，不再使用系统老样式。
+* 5 个卡片式参数分组：基础设置 / 混淆强度 / 运行环境 / 高级设置。
+* 日志面板为深色终端风格，带 `[HH:MM:SS]` 时间戳。
+* 编译为 **Windows GUI 子系统**，运行时不会出现黑色命令行窗口。
+
 ## 原生版功能对照
 
 * 粘贴代码 / 选择文件（支持把文件直接拖进窗口）/ 结果查看与复制

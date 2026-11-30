@@ -1,17 +1,20 @@
 /* ------------------------------------------------------------------
- * main_win32.c —— Obfuscator GUI (Win7 免运行时版)
+ * main_win32.c —— Obfuscator GUI (Win7 免运行时版 · 自绘界面)
  *
- * 单个 exe：不含 Electron / Node / Chromium / WebView2 / .NET。
- * 静态链接，无需安装任何运行库，Windows 7 SP1 及以上可直接双击运行
- * （提供 x86 与 x64 两个版本）。
+ * 界面完全仿照原 Electron 版 index.html：
+ *   · #f9f9f9 背景 + 白色圆角卡片 + #e1e4e8 细边框
+ *   · 顶部三段式 Tab（粘贴 / 选择文件 / 加密结果），激活项带绿色顶条
+ *   · 主按钮 #8ccf98 圆角，悬停变深
+ *   · 复选框自绘（14px 圆角方块 + 白色对勾）
+ *   · 参数区 4 列卡片；日志区深色终端风格（#1e1e1e / 绿色文字）
  *
- *   界面 : 纯 Win32 控件
- *   引擎 : 内嵌 QuickJS，运行打包后的 javascript-obfuscator + Babel
- *   线程 : 混淆在后台线程执行，界面不卡死
+ * 引擎在 obf_core.c 里，界面与引擎完全解耦。
+ * 编译为 Windows 子系统程序，不会出现黑色命令行窗口。
  * ------------------------------------------------------------------ */
-#define _WIN32_WINNT 0x0601 /* Windows 7 */
+#define _WIN32_WINNT 0x0601
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <windowsx.h>
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -20,179 +23,425 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "quickjs.h"
-#include "engine_js_g.h"
+#include "ui_draw.h"
+#include "ui_controls.h"
+#include "obf_core.h"
 #include "resource.h"
 
-#define APP_TITLE L"JS 专业代码混淆器 (Win7 免运行时版)"
-#define WM_APP_LOG (WM_APP + 1)
-#define WM_APP_DONE (WM_APP + 2)
+#define APP_TITLE L"JS 专业代码混淆器 Pro"
+#define WM_APP_LOG (WM_APP + 200)
+#define WM_APP_DONE (WM_APP + 201)
+#define WM_APP_REDRAW (WM_APP + 202)
 
-#define CTRL_TAB 1000
-#define CTRL_ED_INPUT 1001
-#define CTRL_BTN_CLEAR 1002
-#define CTRL_BTN_PICK 1003
-#define CTRL_ST_FILE 1004
-#define CTRL_ED_RESULT 1005
-#define CTRL_BTN_COPY 1006
-#define CTRL_BTN_RUN 1007
-#define CTRL_ST_STATUS 1008
-#define CTRL_LOG 1009
-#define CTRL_ST_SIZES 1010
-#define CTRL_LBL_CONFIG 1011
-#define CTRL_LBL_LOG 1012
-
-#define CFG_BASE 2000
+/* 控件 ID */
 enum {
-    CFG_CHK_AST = CFG_BASE,
-    CFG_ED_ASTKW,
-    CFG_CHK_SIMPLIFY,
-    CFG_CHK_COMPACT,
-    CFG_CHK_SELFDEF,
-    CFG_CHK_DEBUG,
-    CFG_CHK_NOCONSOLE,
-    CFG_CHK_NUMBERS,
-    CFG_CHK_SPLIT,
-    CFG_CHK_UNICODE,
-    CFG_CHK_RENAMEGLOBAL,
-    CFG_LBL_TARGET,
-    CFG_CB_TARGET,
-    CFG_LBL_NAMES,
-    CFG_CB_NAMES,
-    CFG_CHK_DEAD,
-    CFG_ED_DEAD,
-    CFG_CHK_FLATTEN,
-    CFG_ED_FLATTEN,
-    CFG_ED_RESERVED_S,
-    CFG_ED_RESERVED_N,
-    CFG_ED_DOMAIN,
-    CFG_CB_PRESET
+    ID_TAB = 100,
+    ID_EDIT_INPUT,
+    ID_BTN_CLEAR,
+    ID_BTN_PICK,
+    ID_ST_FILE,
+    ID_EDIT_RESULT,
+    ID_BTN_COPY,
+    ID_BTN_RUN,
+    ID_LOG,
+    /* 参数区 */
+    ID_CHK_AST = 200,
+    ID_ED_ASTKW,
+    ID_CHK_SIMPLIFY,
+    ID_CHK_COMPACT,
+    ID_CHK_SELFDEF,
+    ID_CHK_DEBUG,
+    ID_CHK_NOCONSOLE,
+    ID_CHK_NUMBERS,
+    ID_CHK_SPLIT,
+    ID_CHK_UNICODE,
+    ID_CHK_RENAME,
+    ID_CB_PRESET,
+    ID_CB_TARGET,
+    ID_CB_NAMES,
+    ID_CHK_DEAD,
+    ID_ED_DEAD,
+    ID_CHK_FLATTEN,
+    ID_ED_FLATTEN,
+    ID_ED_DOMAIN,
+    ID_ED_RESERVED_S,
+    ID_ED_RESERVED_N,
+    ID_LBL_FOOTER
 };
 
 /* ------------------------------------------------------------------ */
 /* 全局状态                                                            */
 /* ------------------------------------------------------------------ */
 static HWND g_hwnd;
-static HFONT g_fontUi, g_fontCode, g_fontBold;
-static HBRUSH g_brLog;
+static HFONT g_fontUi, g_fontBold, g_fontCode, g_fontTitle, g_fontSmall;
 static int g_dpi = 96;
+static int g_tabHover = -1, g_tabActive = 0;
+static int g_dragOver = 0;
 
-static HWND g_tab, g_page[3];
-static HWND g_edInput, g_edResult, g_btnRun, g_btnCopy, g_btnClear, g_btnPick;
-static HWND g_stFile, g_stStatus, g_stSizes, g_log, g_lblConfig, g_lblLog;
-
+static HWND g_edInput, g_edResult, g_btnClear, g_btnCopy, g_btnPick, g_btnRun;
+static HWND g_log;
 static HWND g_chkAst, g_edAstKw, g_chkSimplify, g_chkCompact, g_chkSelfDef,
     g_chkDebug, g_chkNoConsole, g_chkNumbers, g_chkSplit, g_chkUnicode,
-    g_chkRenameGlobal, g_cbTarget, g_cbNames, g_chkDead, g_edDead,
-    g_chkFlatten, g_edFlatten, g_edReservedS, g_edReservedN, g_edDomain,
-    g_cbPreset;
-static HWND g_lblTarget, g_lblNames;
-static HWND g_cfgWidgets[32];
-static int g_cfgCount = 0;
+    g_chkRename, g_cbPreset, g_cbTarget, g_cbNames, g_chkDead, g_edDead,
+    g_chkFlatten, g_edFlatten, g_edDomain, g_edReservedS, g_edReservedN;
 
-static int g_mode = 0; /* 0=粘贴 1=文件 2=结果 */
+static int g_mode = 0;
 static wchar_t g_selectedFile[MAX_PATH * 4] = {0};
+static wchar_t g_status[256] = L"";
+static wchar_t g_sizes[256] = L"";
+static int g_statusOk = 1;
 static int g_busy = 0;
 
-#define SC(x) MulDiv((x), g_dpi, 96)
+static int S(int v) { return MulDiv(v, g_dpi, 96); }
+static void update_stats(void);
 
-/* ------------------------------------------------------------------ */
-/* 字符串 / 文件工具                                                    */
-/* ------------------------------------------------------------------ */
-static wchar_t *file_to_wide(const wchar_t *path) {
-    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    DWORD size, read = 0;
-    char *buf;
-    int wlen;
-    wchar_t *wbuf;
-    unsigned char *p;
-    DWORD off = 0;
+/* 布局矩形（窗口尺寸变化时重算） */
+typedef struct { RECT card, tab, page, action, cfg, log; } Layout;
+static Layout g_lay;
+static int g_cardX[4], g_cardW = 0, g_innerW = 0;
 
-    if (h == INVALID_HANDLE_VALUE) return NULL;
-    size = GetFileSize(h, NULL);
-    if (size == INVALID_FILE_SIZE) { CloseHandle(h); return NULL; }
-    buf = (char *)malloc(size + 1);
-    if (!buf) { CloseHandle(h); return NULL; }
-    ReadFile(h, buf, size, &read, NULL);
-    CloseHandle(h);
-    buf[read] = 0;
-
-    p = (unsigned char *)buf;
-    /* 跳过 UTF-8 BOM */
-    if (read >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) off = 3;
-
-    wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, buf + off, (int)(read - off), NULL, 0);
-    if (wlen <= 0) {
-        /* 不是合法 UTF-8：按系统 ANSI 代码页解码，保证老文件也能打开 */
-        wlen = MultiByteToWideChar(CP_ACP, 0, buf, (int)read, NULL, 0);
-        wbuf = (wchar_t *)malloc((wlen + 1) * sizeof(wchar_t));
-        if (wbuf) {
-            MultiByteToWideChar(CP_ACP, 0, buf, (int)read, wbuf, wlen);
-            wbuf[wlen] = 0;
-        }
+static void log_line_ex(const wchar_t *text, int stamp) {
+    wchar_t *dup;
+    if (stamp) {
+        SYSTEMTIME st;
+        wchar_t *buf = (wchar_t *)malloc(((text ? wcslen(text) : 0) + 32) * sizeof(wchar_t));
+        GetLocalTime(&st);
+        wsprintfW(buf, L"[%02d:%02d:%02d] %s", st.wHour, st.wMinute, st.wSecond,
+                  text ? text : L"");
+        dup = buf;
     } else {
-        wbuf = (wchar_t *)malloc((wlen + 1) * sizeof(wchar_t));
-        if (wbuf) {
-            MultiByteToWideChar(CP_UTF8, 0, buf + off, (int)(read - off), wbuf, wlen);
-            wbuf[wlen] = 0;
-        }
+        dup = _wcsdup(text ? text : L"");
     }
-    free(buf);
-    return wbuf;
-}
-
-static int wide_to_file(const wchar_t *path, const wchar_t *text) {
-    int len = (int)wcslen(text);
-    int n = WideCharToMultiByte(CP_UTF8, 0, text, len, NULL, 0, NULL, NULL);
-    char *buf = (char *)malloc((size_t)n + 3);
-    HANDLE h;
-    DWORD written = 0;
-    if (!buf) return 0;
-    buf[0] = (char)0xEF; buf[1] = (char)0xBB; buf[2] = (char)0xBF;
-    WideCharToMultiByte(CP_UTF8, 0, text, len, buf + 3, n, NULL, NULL);
-    h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) { free(buf); return 0; }
-    WriteFile(h, buf, (DWORD)(n + 3), &written, NULL);
-    CloseHandle(h);
-    free(buf);
-    return 1;
-}
-
-static wchar_t *edit_text(HWND ed) {
-    int len = GetWindowTextLengthW(ed);
-    wchar_t *buf = (wchar_t *)malloc((len + 1) * sizeof(wchar_t));
-    if (!buf) return NULL;
-    GetWindowTextW(ed, buf, len + 1);
-    return buf;
-}
-
-static void log_wide(const wchar_t *msg) {
-    wchar_t *dup = _wcsdup(msg ? msg : L"");
     PostMessageW(g_hwnd, WM_APP_LOG, 0, (LPARAM)dup);
 }
 
-static void log_utf8(const char *utf8) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
-    wchar_t *w = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
-    if (!w) return;
-    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w, n);
-    log_wide(w);
-    free(w);
+static void log_line(const wchar_t *text) {
+    /* 引擎输出本身已带 >>> / [错误] 等前缀，加时间戳更贴近原版 */
+    log_line_ex(text, 1);
 }
 
-/* UTF-16 -> JSON 字符串字面量（UTF-8 编码，含转义） */
-static char *json_quote(const wchar_t *s, int len) {
+/* ------------------------------------------------------------------ */
+/* 绘制：窗口背景、卡片、Tab、底部按钮                                  */
+/* ------------------------------------------------------------------ */
+static void draw_tabs(HDC dc, RECT rc) {
+    const wchar_t *names[3] = {L"粘贴 JavaScript 代码", L"选择 JavaScript 文件", L"加密结果"};
+    int i;
+    int w = (rc.right - rc.left) / 3;
+    for (i = 0; i < 3; i++) {
+        RECT r = rc;
+        r.left = rc.left + w * i;
+        r.right = (i == 2) ? rc.right : rc.left + w * (i + 1);
+        if (i == g_tabActive) {
+            HBRUSH br = CreateSolidBrush(CLR_PANEL);
+            FillRect(dc, &r, br);
+            DeleteObject(br);
+            {
+                RECT top = r;
+                top.bottom = r.top + S(3);
+                HBRUSH gbr = CreateSolidBrush(CLR_PRIMARY_DARK);
+                FillRect(dc, &top, gbr);
+                DeleteObject(gbr);
+            }
+            {
+                int cx = (r.left + r.right) / 2;
+                HGDIOBJ old = SelectObject(dc, g_fontBold);
+                SIZE sz;
+                GetTextExtentPoint32W(dc, names[i], (int)wcslen(names[i]), &sz);
+                SelectObject(dc, old);
+                ui_text(dc, cx - sz.cx / 2, r.top + (r.bottom - r.top - sz.cy) / 2,
+                        names[i], CLR_TEXT_ACTIVE, g_fontBold);
+            }
+        } else {
+            if (i == g_tabHover) {
+                HBRUSH br = CreateSolidBrush(RGB(0xfd, 0xfd, 0xfd));
+                FillRect(dc, &r, br);
+                DeleteObject(br);
+            }
+            {
+                int cx = (r.left + r.right) / 2;
+                HGDIOBJ old = SelectObject(dc, g_fontUi);
+                SIZE sz;
+                GetTextExtentPoint32W(dc, names[i], (int)wcslen(names[i]), &sz);
+                SelectObject(dc, old);
+                ui_text(dc, cx - sz.cx / 2, r.top + (r.bottom - r.top - sz.cy) / 2,
+                        names[i], i == g_tabHover ? CLR_TEXT_ACTIVE : RGB(0x88, 0x88, 0x88), g_fontUi);
+            }
+        }
+        if (i < 2) {
+            RECT sep = {-1, -1, -1, -1};
+            (void)sep;
+            {
+                HPEN pen = CreatePen(PS_SOLID, 1, CLR_BORDER);
+                HGDIOBJ old = SelectObject(dc, pen);
+                MoveToEx(dc, r.right, r.top + S(12), NULL);
+                LineTo(dc, r.right, r.bottom - S(12));
+                SelectObject(dc, old);
+                DeleteObject(pen);
+            }
+        }
+    }
+    /* 底部分隔线 */
+    {
+        HPEN pen = CreatePen(PS_SOLID, 1, CLR_BORDER);
+        HGDIOBJ old = SelectObject(dc, pen);
+        MoveToEx(dc, rc.left, rc.bottom - 1, NULL);
+        LineTo(dc, rc.right, rc.bottom - 1);
+        SelectObject(dc, old);
+        DeleteObject(pen);
+    }
+}
+
+static void draw_window(HDC dc, int W, int H) {
+    /* 背景 */
+    {
+        HBRUSH br = CreateSolidBrush(CLR_BG);
+        RECT all = {0, 0, W, H};
+        FillRect(dc, &all, br);
+        DeleteObject(br);
+    }
+
+    /* 主卡片 */
+    ui_fill_round(dc, g_lay.card, S(6), CLR_PANEL, CLR_BORDER);
+    draw_tabs(dc, g_lay.tab);
+
+    /* 卡片内操作条 */
+    {
+        RECT bar = g_lay.action;
+        HPEN pen = CreatePen(PS_SOLID, 1, CLR_BORDER);
+        HGDIOBJ old = SelectObject(dc, pen);
+        MoveToEx(dc, bar.left, bar.top, NULL);
+        LineTo(dc, bar.right, bar.top);
+        SelectObject(dc, old);
+        DeleteObject(pen);
+    }
+
+    /* 状态文字 */
+    if (g_status[0]) {
+        ui_text(dc, g_lay.action.left + S(140), g_lay.action.top + S(9),
+                g_status, g_statusOk ? RGB(0x3c, 0x9d, 0x4a) : CLR_DANGER, g_fontBold);
+    }
+    if (g_sizes[0]) {
+        HGDIOBJ old = SelectObject(dc, g_fontSmall);
+        SIZE sz;
+        GetTextExtentPoint32W(dc, g_sizes, (int)wcslen(g_sizes), &sz);
+        SelectObject(dc, old);
+        ui_text(dc, g_lay.action.right - sz.cx - S(12), g_lay.action.top + S(10),
+                g_sizes, RGB(0x88, 0x88, 0x88), g_fontSmall);
+    }
+
+    /* 文件模式：选中路径 / 提示 */
+    if (g_mode == 1) {
+        RECT p = g_lay.page;
+        const wchar_t *msg = g_selectedFile[0] ? g_selectedFile
+                                              : L"点击上方按钮选择 .js 文件，或把文件直接拖进窗口";
+        HGDIOBJ old = SelectObject(dc, g_selectedFile[0] ? g_fontUi : g_fontSmall);
+        SIZE sz;
+        RECT tr = p;
+        DrawTextW(dc, msg, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_WORD_ELLIPSIS);
+        SelectObject(dc, old);
+        (void)sz;
+    }
+
+    /* 参数区：4 个白底圆角卡片 + 卡片标题 */
+    if (g_cardW > 0) {
+        static const wchar_t *titles[4] = {L"基础设置", L"混淆强度", L"运行环境", L"高级设置"};
+        int i;
+        for (i = 0; i < 4; i++) {
+            RECT r;
+            r.left = g_cardX[i];
+            r.right = g_cardX[i] + g_cardW;
+            r.top = g_lay.cfg.top + S(40);
+            r.bottom = g_lay.cfg.top + S(40) + S(184);
+            ui_fill_round(dc, r, S(4), CLR_PANEL, CLR_BORDER);
+            ui_text(dc, r.left + S(12), r.top + S(9), titles[i], CLR_TEXT_DARK, g_fontBold);
+            {
+                HPEN pen = CreatePen(PS_SOLID, 1, RGB(0xee, 0xee, 0xee));
+                HGDIOBJ oldp = SelectObject(dc, pen);
+                MoveToEx(dc, r.left + S(12), r.top + S(30), NULL);
+                LineTo(dc, r.right - S(12), r.top + S(30));
+                SelectObject(dc, oldp);
+                DeleteObject(pen);
+            }
+        }
+    }
+
+    /* 分区标题：高级参数配置 / 调试日志 */
+    {
+        RECT c = g_lay.cfg;
+        RECT bar = {c.left, c.top + S(2), c.left + S(4), c.top + S(20)};
+        HBRUSH br = CreateSolidBrush(CLR_PRIMARY);
+        FillRect(dc, &bar, br);
+        DeleteObject(br);
+        ui_text(dc, c.left + S(12), c.top + S(1), L"高级参数配置", CLR_TEXT_DARK, g_fontTitle);
+    }
+    {
+        RECT l = g_lay.log;
+        RECT bar = {l.left, l.top + S(2), l.left + S(4), l.top + S(20)};
+        HBRUSH br = CreateSolidBrush(CLR_PRIMARY);
+        FillRect(dc, &bar, br);
+        DeleteObject(br);
+        ui_text(dc, l.left + S(12), l.top + S(1), L"调试日志", CLR_TEXT_DARK, g_fontTitle);
+    }
+
+    /* 拖放高亮 */
+    if (g_dragOver) {
+        HPEN pen = CreatePen(PS_DASH, 1, CLR_PRIMARY_DARK);
+        HGDIOBJ old = SelectObject(dc, pen);
+        HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, g_lay.card.left + 2, g_lay.card.top + 2, g_lay.card.right - 2, g_lay.card.bottom - 2);
+        SelectObject(dc, ob);
+        SelectObject(dc, old);
+        DeleteObject(pen);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* 布局                                                                */
+/* ------------------------------------------------------------------ */
+static void layout(int W, int H) {
+    int pad = S(18);
+    int cardW = W - pad * 2;
+    int cardH;
+    int cfgH = S(238);
+    int logH = S(150);
+    int contentH;
+
+    /* 卡片：顶到配置区之前 */
+    cardH = H - pad * 2 - cfgH - logH - S(52);
+    if (cardH < S(300)) cardH = S(300);
+
+    g_lay.card.left = pad;
+    g_lay.card.top = pad;
+    g_lay.card.right = pad + cardW;
+    g_lay.card.bottom = pad + cardH;
+
+    g_lay.tab = g_lay.card;
+    g_lay.tab.left += 1;
+    g_lay.tab.right -= 1;
+    g_lay.tab.top += 1;
+    g_lay.tab.bottom = g_lay.tab.top + S(48);
+
+    g_lay.action = g_lay.card;
+    g_lay.action.left += 1;
+    g_lay.action.right -= 1;
+    g_lay.action.bottom -= 1;
+    g_lay.action.top = g_lay.action.bottom - S(48);
+
+    g_lay.page = g_lay.card;
+    g_lay.page.left += 1;
+    g_lay.page.right -= 1;
+    g_lay.page.top = g_lay.tab.bottom;
+    g_lay.page.bottom = g_lay.action.top;
+
+    contentH = g_lay.page.bottom - g_lay.page.top;
+
+    /* 参数区 / 日志区 */
+    g_lay.cfg.left = pad;
+    g_lay.cfg.right = pad + cardW;
+    g_lay.cfg.top = g_lay.card.bottom + S(26);
+    g_lay.cfg.bottom = g_lay.cfg.top + cfgH;
+
+    g_lay.log.left = pad;
+    g_lay.log.right = pad + cardW;
+    g_lay.log.top = g_lay.cfg.bottom + S(30);
+    g_lay.log.bottom = g_lay.log.top + logH;
+
+    /* ---- 内容页控件 ---- */
+    if (g_edInput) {
+        MoveWindow(g_edInput, g_lay.page.left + S(2), g_lay.page.top + S(2),
+                   g_lay.page.right - g_lay.page.left - S(4), contentH - S(4), TRUE);
+        MoveWindow(g_btnClear, g_lay.page.right - S(86), g_lay.page.top + S(10), S(72), S(28), TRUE);
+        MoveWindow(g_edResult, g_lay.page.left + S(2), g_lay.page.top + S(2),
+                   g_lay.page.right - g_lay.page.left - S(4), contentH - S(4), TRUE);
+        MoveWindow(g_btnCopy, g_lay.page.right - S(108), g_lay.page.top + S(10), S(94), S(28), TRUE);
+        MoveWindow(g_btnPick, g_lay.page.left + (g_lay.page.right - g_lay.page.left) / 2 - S(100),
+                   g_lay.page.top + contentH / 2 - S(52), S(200), S(36), TRUE);
+    }
+    /* 主按钮 */
+    MoveWindow(g_btnRun, g_lay.action.left + S(12), g_lay.action.top + S(9), S(112), S(30), TRUE);
+
+    /* ---- 参数区：4 个卡片，列内边距 12px（与 index.html 的 .panel 一致）---- */
+    {
+        int gap = S(12);
+        int colW = (cardW - gap * 3) / 4;
+        int baseX = g_lay.cfg.left;
+        int topY = g_lay.cfg.top + S(72);
+        int x0 = baseX + S(12), x1 = baseX + colW + gap + S(12);
+        int x2 = baseX + (colW + gap) * 2 + S(12), x3 = baseX + (colW + gap) * 3 + S(12);
+        int rowH = S(24);
+        int innerW = colW - S(24);
+        g_cardX[0] = baseX; g_cardX[1] = baseX + colW + gap;
+        g_cardX[2] = baseX + (colW + gap) * 2; g_cardX[3] = baseX + (colW + gap) * 3;
+        g_cardW = colW;
+        g_innerW = innerW;
+
+        /* 第 1 列：基础设置 */
+        MoveWindow(g_chkAst, x0, topY, innerW, S(22), TRUE);
+        MoveWindow(g_edAstKw, x0, topY + rowH, innerW, S(24), TRUE);
+        MoveWindow(g_chkSimplify, x0, topY + rowH * 2, innerW, S(22), TRUE);
+        MoveWindow(g_chkCompact, x0, topY + rowH * 3, innerW, S(22), TRUE);
+        MoveWindow(g_chkSelfDef, x0, topY + rowH * 4, innerW, S(22), TRUE);
+        MoveWindow(g_chkDebug, x0, topY + rowH * 5, innerW, S(22), TRUE);
+        MoveWindow(g_chkNoConsole, x0, topY + rowH * 6, innerW, S(22), TRUE);
+
+        /* 第 2 列：混淆强度 / 预设 */
+        MoveWindow(g_cbPreset, x1, topY, innerW, S(26), TRUE);
+        MoveWindow(g_chkNumbers, x1, topY + rowH * 1 + S(8), innerW, S(22), TRUE);
+        MoveWindow(g_chkSplit, x1, topY + rowH * 2 + S(8), innerW, S(22), TRUE);
+        MoveWindow(g_chkUnicode, x1, topY + rowH * 3 + S(8), innerW, S(22), TRUE);
+        MoveWindow(g_chkRename, x1, topY + rowH * 4 + S(8), innerW, S(22), TRUE);
+
+        /* 第 3 列：运行环境 / 标识符 */
+        MoveWindow(g_cbTarget, x2, topY, innerW, S(26), TRUE);
+        MoveWindow(g_cbNames, x2, topY + rowH * 2, innerW, S(26), TRUE);
+        MoveWindow(g_chkDead, x2, topY + rowH * 4, innerW - S(56), S(22), TRUE);
+        MoveWindow(g_edDead, x2 + innerW - S(52), topY + rowH * 4 - S(1), S(52), S(24), TRUE);
+        MoveWindow(g_chkFlatten, x2, topY + rowH * 5, innerW - S(56), S(22), TRUE);
+        MoveWindow(g_edFlatten, x2 + innerW - S(52), topY + rowH * 5 - S(1), S(52), S(24), TRUE);
+
+        /* 第 4 列：高级设置 */
+        MoveWindow(g_edReservedS, x3, topY, innerW, S(24), TRUE);
+        MoveWindow(g_edReservedN, x3, topY + rowH * 2, innerW, S(24), TRUE);
+        MoveWindow(g_edDomain, x3, topY + rowH * 4, innerW, S(24), TRUE);
+    }
+
+    /* 日志 */
+    MoveWindow(g_log, g_lay.log.left, g_lay.log.top + S(24),
+               cardW, g_lay.log.bottom - g_lay.log.top - S(24), TRUE);
+
+    InvalidateRect(g_hwnd, NULL, FALSE);
+}
+
+/* ------------------------------------------------------------------ */
+/* 请求拼装                                                            */
+/* ------------------------------------------------------------------ */
+typedef struct { char *buf; size_t len, cap; } Buf;
+
+static void buf_init(Buf *b) {
+    b->cap = 2048;
+    b->buf = (char *)malloc(b->cap);
+    b->buf[0] = 0;
+    b->len = 0;
+}
+static void buf_add(Buf *b, const char *s) {
+    size_t n = strlen(s);
+    if (b->len + n + 1 > b->cap) {
+        b->cap = (b->len + n + 1) * 2;
+        b->buf = (char *)realloc(b->buf, b->cap);
+    }
+    memcpy(b->buf + b->len, s, n + 1);
+    b->len += n;
+}
+
+static char *json_str(const wchar_t *s) {
+    int len = (int)wcslen(s);
     int n = WideCharToMultiByte(CP_UTF8, 0, s, len, NULL, 0, NULL, NULL);
     char *tmp = (char *)malloc((size_t)n + 1);
-    char *out;
+    char *out = (char *)malloc((size_t)n * 6 + 8);
     size_t o = 0;
     int i;
-    if (!tmp) return NULL;
     WideCharToMultiByte(CP_UTF8, 0, s, len, tmp, n, NULL, NULL);
     tmp[n] = 0;
-
-    out = (char *)malloc((size_t)n * 6 + 8);
-    if (!out) { free(tmp); return NULL; }
     out[o++] = '"';
     for (i = 0; i < n; i++) {
         unsigned char c = (unsigned char)tmp[i];
@@ -213,43 +462,26 @@ static char *json_quote(const wchar_t *s, int len) {
     return out;
 }
 
-typedef struct { char *buf; size_t len, cap; } StrBuf;
-
-static void sb_init(StrBuf *sb, size_t cap) {
-    sb->buf = (char *)malloc(cap);
-    sb->buf[0] = 0;
-    sb->len = 0;
-    sb->cap = cap;
-}
-
-static void sb_add(StrBuf *sb, const char *s) {
-    size_t n = strlen(s);
-    if (sb->len + n + 1 > sb->cap) {
-        sb->cap = (sb->len + n + 1) * 2 + 256;
-        sb->buf = (char *)realloc(sb->buf, sb->cap);
-    }
-    memcpy(sb->buf + sb->len, s, n + 1);
-    sb->len += n;
-}
-
-/* 逗号/换行分隔的文本 -> JSON 数组 */
-static void sb_add_list(StrBuf *sb, HWND ed, int allowNewline) {
-    wchar_t *txt = edit_text(ed);
+static void buf_add_list(Buf *b, HWND ed) {
+    wchar_t *txt = uic_get_text(ed, NULL);
     wchar_t *p, *start;
     int first = 1;
-    sb_add(sb, "[");
+    buf_add(b, "[");
     if (txt) {
         start = txt;
         for (p = txt;; p++) {
-            int isSep = (*p == L',' || *p == L'，' || (allowNewline && *p == L'\n') || *p == 0);
-            if (isSep) {
-                int a = 0, b = (int)(p - start);
-                while (a < b && (start[a] == L' ' || start[a] == L'\r' || start[a] == L'\t')) a++;
-                while (b > a && (start[b - 1] == L' ' || start[b - 1] == L'\r' || start[b - 1] == L'\t')) b--;
-                if (b > a) {
-                    char *js = json_quote(start + a, b - a);
-                    if (!first) sb_add(sb, ",");
-                    sb_add(sb, js);
+            if (*p == L',' || *p == L'，' || *p == L'\n' || *p == 0) {
+                int a = 0, z = (int)(p - start);
+                while (a < z && (start[a] == L' ' || start[a] == L'\r' || start[a] == L'\t')) a++;
+                while (z > a && (start[z - 1] == L' ' || start[z - 1] == L'\r' || start[z - 1] == L'\t')) z--;
+                if (z > a) {
+                    wchar_t save = start[z];
+                    char *js;
+                    start[z] = 0;
+                    js = json_str(start + a);
+                    start[z] = save;
+                    if (!first) buf_add(b, ",");
+                    buf_add(b, js);
                     free(js);
                     first = 0;
                 }
@@ -259,479 +491,226 @@ static void sb_add_list(StrBuf *sb, HWND ed, int allowNewline) {
         }
         free(txt);
     }
-    sb_add(sb, "]");
-}
-
-static int is_checked(HWND h) { return h && SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED; }
-
-static int combo_index(HWND cb) {
-    int i = (int)SendMessageW(cb, CB_GETCURSEL, 0, 0);
-    return i == CB_ERR ? 0 : i;
-}
-
-/* ------------------------------------------------------------------ */
-/* 引擎线程                                                            */
-/* ------------------------------------------------------------------ */
-typedef struct {
-    char *request;
-    int file_mode;
-    wchar_t *file_path;
-} Job;
-
-typedef struct {
-    int ok;
-    wchar_t *code;
-    long original_size, obfuscated_size;
-    wchar_t *error;
-} JobResult;
-
-static JSValue js_bridge_log(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    if (argc >= 1) {
-        const char *s = JS_ToCString(ctx, argv[0]);
-        if (s) {
-            size_t l = strlen(s);
-            if (l > 8000) l = 8000;
-            char *tmp = (char *)malloc(l + 1);
-            memcpy(tmp, s, l);
-            tmp[l] = 0;
-            log_utf8(tmp);
-            free(tmp);
-            JS_FreeCString(ctx, s);
-        }
-    }
-    return JS_UNDEFINED;
-}
-
-/* ---------------- 极简 JSON 取值（只处理引擎返回格式） ---------------- */
-static const char *json_key(const char *json, const char *key) {
-    char pat[64];
-    const char *p;
-    sprintf(pat, "\"%s\":", key);
-    p = strstr(json, pat);
-    return p ? p + strlen(pat) : NULL;
-}
-
-/* 反转义 JSON 字符串；成功返回 malloc 的 UTF-8，失败返回 NULL */
-static char *json_string_dup(const char *p) {
-    size_t cap = 256, len = 0;
-    char *out;
-    if (!p || *p != '"') return NULL;
-    p++;
-    out = (char *)malloc(cap);
-    if (!out) return NULL;
-    while (*p && *p != '"') {
-        unsigned int cp = 0;
-        char c = *p;
-        if (c == '\\') {
-            p++;
-            switch (*p) {
-                case 'n': c = '\n'; p++; break;
-                case 'r': c = '\r'; p++; break;
-                case 't': c = '\t'; p++; break;
-                case 'b': c = '\b'; p++; break;
-                case 'f': c = '\f'; p++; break;
-                case 'u': {
-                    int i;
-                    for (i = 0; i < 4 && p[1 + i]; i++) {
-                        char h = p[1 + i];
-                        unsigned int v = 0;
-                        if (h >= '0' && h <= '9') v = (unsigned)(h - '0');
-                        else if (h >= 'a' && h <= 'f') v = (unsigned)(h - 'a' + 10);
-                        else if (h >= 'A' && h <= 'F') v = (unsigned)(h - 'A' + 10);
-                        cp = (cp << 4) | v;
-                    }
-                    p += 5;
-                    if (cp >= 0xD800 && cp <= 0xDBFF && p[0] == '\\' && p[1] == 'u') {
-                        unsigned int lo = 0;
-                        for (i = 0; i < 4 && p[2 + i]; i++) {
-                            char h = p[2 + i];
-                            unsigned int v = 0;
-                            if (h >= '0' && h <= '9') v = (unsigned)(h - '0');
-                            else if (h >= 'a' && h <= 'f') v = (unsigned)(h - 'a' + 10);
-                            else if (h >= 'A' && h <= 'F') v = (unsigned)(h - 'A' + 10);
-                            lo = (lo << 4) | v;
-                        }
-                        p += 6;
-                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                    }
-                    if (len + 5 > cap) { cap = (len + 5) * 2; out = (char *)realloc(out, cap); }
-                    if (cp < 0x80) out[len++] = (char)cp;
-                    else if (cp < 0x800) {
-                        out[len++] = (char)(0xC0 | (cp >> 6));
-                        out[len++] = (char)(0x80 | (cp & 0x3F));
-                    } else if (cp < 0x10000) {
-                        out[len++] = (char)(0xE0 | (cp >> 12));
-                        out[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                        out[len++] = (char)(0x80 | (cp & 0x3F));
-                    } else {
-                        out[len++] = (char)(0xF0 | (cp >> 18));
-                        out[len++] = (char)(0x80 | ((cp >> 12) & 0x3F));
-                        out[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                        out[len++] = (char)(0x80 | (cp & 0x3F));
-                    }
-                    continue;
-                }
-                default: c = *p; p++; break;
-            }
-        } else {
-            p++;
-        }
-        if (len + 2 > cap) { cap *= 2; out = (char *)realloc(out, cap); }
-        out[len++] = c;
-    }
-    out[len] = 0;
-    return out;
-}
-
-static wchar_t *utf8_to_wide(const char *s) {
-    int n;
-    wchar_t *w;
-    if (!s) return NULL;
-    n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
-    w = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
-    if (!w) return NULL;
-    MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n);
-    return w;
-}
-
-static int parse_engine_result(char *json, JobResult *res) {
-    const char *p = json_key(json, "ok");
-    char *code = NULL, *err = NULL;
-    if (p && strncmp(p, "true", 4) == 0) res->ok = 1;
-    p = json_key(json, "originalSize");
-    if (p) res->original_size = atol(p);
-    p = json_key(json, "obfuscatedSize");
-    if (p) res->obfuscated_size = atol(p);
-    if (res->ok) {
-        p = json_key(json, "code");
-        code = p ? json_string_dup(p) : NULL;
-        res->code = utf8_to_wide(code);
-        free(code);
-        if (!res->code) res->ok = 0;
-    }
-    if (!res->ok) {
-        p = json_key(json, "error");
-        err = p ? json_string_dup(p) : NULL;
-        res->error = utf8_to_wide(err ? err : "未知错误");
-        free(err);
-    }
-    return res->ok;
-}
-
-static DWORD WINAPI worker(LPVOID param) {
-    Job *job = (Job *)param;
-    JobResult *res = (JobResult *)calloc(1, sizeof(JobResult));
-    JSRuntime *rt = JS_NewRuntime();
-    JSContext *ctx;
-    JSValue global, ev;
-
-    /* 与 CreateThread 申请的栈配合：QuickJS 内部上限 < 线程栈上限 */
-    JS_SetMaxStackSize(rt, 6 * 1024 * 1024);
-    ctx = JS_NewContext(rt);
-
-    global = JS_GetGlobalObject(ctx);
-    JS_SetPropertyStr(ctx, global, "__request", JS_NewString(ctx, job->request));
-    JS_SetPropertyStr(ctx, global, "log", JS_NewCFunction(ctx, js_bridge_log, "log", 1));
-    JS_FreeValue(ctx, global);
-
-    ev = JS_Eval(ctx, (const char *)ENGINE_JS, ENGINE_JS_len, "engine.js", JS_EVAL_TYPE_GLOBAL);
-    if (JS_IsException(ev)) {
-        res->error = _wcsdup(L"引擎加载失败（详见日志）");
-        log_utf8("!!!! 引擎加载失败");
-        {
-            JSValue e = JS_GetException(ctx);
-            const char *s = JS_ToCString(ctx, e);
-            if (s) { log_utf8(s); JS_FreeCString(ctx, s); }
-            JS_FreeValue(ctx, e);
-        }
-    } else {
-        JSValue fn, out;
-        JS_FreeValue(ctx, ev);
-        global = JS_GetGlobalObject(ctx);
-        fn = JS_GetPropertyStr(ctx, global, "__obfuscate");
-        out = JS_Call(ctx, fn, global, 0, NULL);
-        if (JS_IsException(out)) {
-            res->error = _wcsdup(L"引擎执行异常（详见日志）");
-            {
-                JSValue e = JS_GetException(ctx);
-                const char *s = JS_ToCString(ctx, e);
-                if (s) { log_utf8(s); JS_FreeCString(ctx, s); }
-                JS_FreeValue(ctx, e);
-            }
-        } else {
-            size_t l = 0;
-            const char *s = JS_ToCStringLen(ctx, &l, out);
-            if (s) {
-                char *json = (char *)malloc(l + 1);
-                memcpy(json, s, l);
-                json[l] = 0;
-                parse_engine_result(json, res);
-                free(json);
-                JS_FreeCString(ctx, s);
-            }
-            JS_FreeValue(ctx, out);
-        }
-        JS_FreeValue(ctx, fn);
-        JS_FreeValue(ctx, global);
-    }
-
-    JS_FreeContext(ctx);
-    JS_FreeRuntime(rt);
-    free(job->request);
-    free(job->file_path);
-    free(job);
-
-    PostMessageW(g_hwnd, WM_APP_DONE, 0, (LPARAM)res);
-    return 0;
+    buf_add(b, "]");
 }
 
 static void start_job(void) {
-    StrBuf sb;
-    Job *job;
+    static const char *targets[] = {"browser", "browser-no-eval", "node", "node-pure"};
+    static const char *names[] = {"hexadecimal", "mangled", "mangled-shuffled", "dictionary"};
+    Buf b;
+    ObfJob *job;
     wchar_t *code = NULL;
-    const char *targets[] = {"browser", "browser-no-eval", "node", "node-pure"};
-    const char *names[] = {"hexadecimal", "mangled", "mangled-shuffled", "dictionary"};
-    struct { HWND h; const char *key; } flags[] = {
-        {g_chkSimplify, "simplify"},
-        {g_chkCompact, "compact"},
-        {g_chkSelfDef, "selfDefending"},
-        {g_chkDebug, "debugProtection"},
-        {g_chkNoConsole, "disableConsoleOutput"},
-        {g_chkNumbers, "numbersToExpressions"},
-        {g_chkSplit, "splitStrings"},
-        {g_chkUnicode, "unicodeEscapeSequence"},
-        {g_chkRenameGlobal, "renameGlobals"},
-        {g_chkDead, "deadCodeInjection"},
-        {g_chkFlatten, "controlFlowFlattening"}};
-    int i, ti, ni;
     char num[96];
+    int i;
 
     if (g_busy) return;
 
     if (g_mode == 0) {
-        code = edit_text(g_edInput);
+        code = uic_get_text(g_edInput, NULL);
         if (!code || !code[0]) {
-            log_wide(L"[错误] 粘贴框为空");
+            lstrcpynW(g_status, L"错误：粘贴框为空", 255);
+            g_statusOk = 0;
+            log_line(L"[错误] 粘贴框为空");
+            InvalidateRect(g_hwnd, NULL, FALSE);
             free(code);
             return;
         }
     } else {
-        if (!g_selectedFile[0]) { log_wide(L"[错误] 未选择文件"); return; }
-        code = file_to_wide(g_selectedFile);
-        if (!code) { log_wide(L"[错误] 文件读取失败"); return; }
+        HANDLE h;
+        DWORD size = 0, read = 0;
+        char *raw;
+        int wlen;
+        if (!g_selectedFile[0]) {
+            lstrcpynW(g_status, L"错误：未选择文件", 255);
+            g_statusOk = 0;
+            log_line(L"[错误] 未选择文件");
+            InvalidateRect(g_hwnd, NULL, FALSE);
+            return;
+        }
+        h = CreateFileW(g_selectedFile, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (h == INVALID_HANDLE_VALUE) {
+            lstrcpynW(g_status, L"错误：文件读取失败", 255);
+            g_statusOk = 0;
+            log_line(L"[错误] 文件读取失败");
+            InvalidateRect(g_hwnd, NULL, FALSE);
+            return;
+        }
+        size = GetFileSize(h, NULL);
+        raw = (char *)malloc(size + 1);
+        ReadFile(h, raw, size, &read, NULL);
+        CloseHandle(h);
+        raw[read] = 0;
+        wlen = MultiByteToWideChar(CP_UTF8, 0, raw, (int)read, NULL, 0);
+        if (wlen <= 0) wlen = MultiByteToWideChar(CP_ACP, 0, raw, (int)read, NULL, 0);
+        code = (wchar_t *)malloc(((size_t)wlen + 1) * sizeof(wchar_t));
+        if (wlen > 0 && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw, (int)read, NULL, 0) > 0)
+            MultiByteToWideChar(CP_UTF8, 0, raw, (int)read, code, wlen);
+        else
+            MultiByteToWideChar(CP_ACP, 0, raw, (int)read, code, wlen);
+        code[wlen] = 0;
+        free(raw);
     }
 
-    sb_init(&sb, 4096);
-    sb_add(&sb, "{\"code\":");
+    buf_init(&b);
+    buf_add(&b, "{\"code\":");
     {
-        char *q = json_quote(code, (int)wcslen(code));
-        sb_add(&sb, q);
+        char *q = json_str(code);
+        buf_add(&b, q);
         free(q);
     }
     free(code);
-    sb_add(&sb, ",\"mode\":");
-    sb_add(&sb, g_mode == 0 ? "\"paste\"" : "\"file\"");
-    sb_add(&sb, ",\"fileName\":");
+    buf_add(&b, ",\"mode\":");
+    buf_add(&b, g_mode == 0 ? "\"paste\"" : "\"file\"");
+    buf_add(&b, ",\"fileName\":");
     {
-        char *q = json_quote(g_selectedFile, (int)wcslen(g_selectedFile));
-        sb_add(&sb, q);
+        char *q = json_str(g_selectedFile);
+        buf_add(&b, q);
         free(q);
     }
-
-    ti = combo_index(g_cbTarget);
-    if (ti < 0 || ti > 3) ti = 0;
-    sprintf(num, ",\"target\":\"%s\"", targets[ti]);
-    sb_add(&sb, num);
-
-    ni = combo_index(g_cbNames);
-    if (ni < 0 || ni > 3) ni = 0;
-    sprintf(num, ",\"identifierNamesGenerator\":\"%s\"", names[ni]);
-    sb_add(&sb, num);
-
-    sb_add(&sb, ",\"enableCustomAST\":");
-    sb_add(&sb, is_checked(g_chkAst) ? "true" : "false");
-    sb_add(&sb, ",\"astKeywords\":");
-    sb_add_list(&sb, g_edAstKw, 0);
-
-    for (i = 0; i < (int)(sizeof(flags) / sizeof(flags[0])); i++) {
-        sprintf(num, ",\"%s\":", flags[i].key);
-        sb_add(&sb, num);
-        sb_add(&sb, is_checked(flags[i].h) ? "true" : "false");
-    }
+    sprintf(num, ",\"target\":\"%s\"", targets[uic_sel(g_cbTarget) & 3]);
+    buf_add(&b, num);
+    sprintf(num, ",\"identifierNamesGenerator\":\"%s\"", names[uic_sel(g_cbNames) & 3]);
+    buf_add(&b, num);
+    buf_add(&b, ",\"enableCustomAST\":");
+    buf_add(&b, uic_checked(g_chkAst) ? "true" : "false");
+    buf_add(&b, ",\"astKeywords\":");
+    buf_add_list(&b, g_edAstKw);
 
     {
-        wchar_t *t = edit_text(g_edDead);
+        struct { HWND h; const char *k; } flags[] = {
+            {g_chkSimplify, "simplify"}, {g_chkCompact, "compact"},
+            {g_chkSelfDef, "selfDefending"}, {g_chkDebug, "debugProtection"},
+            {g_chkNoConsole, "disableConsoleOutput"}, {g_chkNumbers, "numbersToExpressions"},
+            {g_chkSplit, "splitStrings"}, {g_chkUnicode, "unicodeEscapeSequence"},
+            {g_chkRename, "renameGlobals"}, {g_chkDead, "deadCodeInjection"},
+            {g_chkFlatten, "controlFlowFlattening"}};
+        for (i = 0; i < (int)(sizeof(flags) / sizeof(flags[0])); i++) {
+            sprintf(num, ",\"%s\":", flags[i].k);
+            buf_add(&b, num);
+            buf_add(&b, uic_checked(flags[i].h) ? "true" : "false");
+        }
+    }
+    {
+        wchar_t *t = uic_get_text(g_edDead, NULL);
         double v = t ? _wtof(t) : 0.4;
         free(t);
         if (v <= 0 || v > 1) v = 0.4;
         sprintf(num, ",\"deadCodeInjectionThreshold\":%.2f", v);
-        sb_add(&sb, num);
+        buf_add(&b, num);
     }
     {
-        wchar_t *t = edit_text(g_edFlatten);
+        wchar_t *t = uic_get_text(g_edFlatten, NULL);
         double v = t ? _wtof(t) : 0.75;
         free(t);
         if (v <= 0 || v > 1) v = 0.75;
         sprintf(num, ",\"controlFlowFlatteningThreshold\":%.2f", v);
-        sb_add(&sb, num);
+        buf_add(&b, num);
     }
+    buf_add(&b, ",\"domainLock\":");
+    buf_add_list(&b, g_edDomain);
+    buf_add(&b, ",\"reservedStrings\":");
+    buf_add_list(&b, g_edReservedS);
+    buf_add(&b, ",\"reservedNames\":");
+    buf_add_list(&b, g_edReservedN);
+    buf_add(&b, "}");
 
-    sb_add(&sb, ",\"domainLock\":");
-    sb_add_list(&sb, g_edDomain, 1);
-    sb_add(&sb, ",\"reservedStrings\":");
-    sb_add_list(&sb, g_edReservedS, 1);
-    sb_add(&sb, ",\"reservedNames\":");
-    sb_add_list(&sb, g_edReservedN, 1);
-    sb_add(&sb, "}");
-
-    job = (Job *)calloc(1, sizeof(Job));
-    job->request = sb.buf;
+    job = (ObfJob *)calloc(1, sizeof(ObfJob));
+    job->request = b.buf;
     job->file_mode = (g_mode == 1);
     job->file_path = g_selectedFile[0] ? _wcsdup(g_selectedFile) : NULL;
 
     g_busy = 1;
-    EnableWindow(g_btnRun, FALSE);
-    SetWindowTextW(g_btnRun, L"正在处理...");
-    SetWindowTextW(g_stStatus, L"");
-    SetWindowTextW(g_stSizes, L"");
-    CreateThread(NULL, 16 * 1024 * 1024, worker, job, 0, NULL);
+    g_status[0] = 0;
+    g_sizes[0] = 0;
+    InvalidateRect(g_hwnd, NULL, FALSE);
+    update_stats();
+    log_line(L">>> 开始混淆流程...");
+    obf_start(job);
 }
 
 /* ------------------------------------------------------------------ */
-/* 界面布局                                                            */
+/* 引擎回调（后台线程 -> 主线程）                                       */
 /* ------------------------------------------------------------------ */
-static HWND mk(const wchar_t *cls, const wchar_t *text, DWORD style, DWORD exStyle, int id, HWND parent) {
-    HWND h = CreateWindowExW(exStyle, cls, text, WS_CHILD | style, 0, 0, 10, 10, parent,
-                             (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
-    if (h) SendMessageW(h, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
-    return h;
+static void on_engine_log(const wchar_t *msg) {
+    log_line(msg);
 }
 
-static HWND mkEdit(int id, HWND parent, int multiline, int readonly, HFONT font, const wchar_t *cue) {
-    DWORD style = WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL;
-    HWND h;
-    if (multiline) style = WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | WS_VSCROLL;
-    if (readonly) style |= ES_READONLY;
-    h = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", style, 0, 0, 10, 10, parent,
-                        (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
-    if (h) {
-        SendMessageW(h, WM_SETFONT, (WPARAM)(font ? font : g_fontUi), TRUE);
-        if (cue) SendMessageW(h, EM_SETCUEBANNER, TRUE, (LPARAM)cue);
+static void on_engine_done(ObfResult *res) {
+    PostMessageW(g_hwnd, WM_APP_DONE, 0, (LPARAM)res);
+}
+
+static void finish_job(ObfResult *res) {
+    g_busy = 0;
+    if (res->ok) {
+        g_statusOk = 1;
+        lstrcpynW(g_status, L"混淆成功！", 255);
+        wsprintfW(g_sizes, L"原始 %ld B → 混淆后 %ld B", res->original_size, res->obfuscated_size);
+        uic_set_text(g_edResult, res->code ? res->code : L"");
+        log_line(L"[成功] 混淆完成");
+        if (g_mode == 1 && g_selectedFile[0]) {
+            wchar_t out[MAX_PATH * 4];
+            wchar_t *dot, *slash;
+            HANDLE h;
+            int len = (int)wcslen(res->code ? res->code : L"");
+            int n = WideCharToMultiByte(CP_UTF8, 0, res->code, len, NULL, 0, NULL, NULL);
+            char *utf8 = (char *)malloc((size_t)n + 3);
+            DWORD written = 0;
+            lstrcpynW(out, g_selectedFile, MAX_PATH * 4);
+            slash = wcsrchr(out, L'\\');
+            dot = wcsrchr(out, L'.');
+            if (slash && dot && dot > slash) *dot = 0;
+            lstrcatW(out, L"_obfuscated.js");
+            utf8[0] = (char)0xEF; utf8[1] = (char)0xBB; utf8[2] = (char)0xBF;
+            WideCharToMultiByte(CP_UTF8, 0, res->code, len, utf8 + 3, n, NULL, NULL);
+            h = CreateFileW(out, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (h != INVALID_HANDLE_VALUE) {
+                WriteFile(h, utf8, (DWORD)(n + 3), &written, NULL);
+                CloseHandle(h);
+                {
+                    wchar_t msg[MAX_PATH * 4 + 40];
+                    wsprintfW(msg, L"[信息] 已写入: %s", out);
+                    log_line(msg);
+                }
+            } else {
+                log_line(L"[错误] 结果文件写入失败（目录可能不可写）");
+            }
+            free(utf8);
+        }
+        g_tabActive = 2;
+    } else {
+        g_statusOk = 0;
+        lstrcpynW(g_status, L"混淆失败", 255);
+        log_line(res->error ? res->error : L"[错误] 混淆失败");
     }
-    return h;
-}
-
-static HWND mkCombo(int id, HWND parent, const wchar_t *const *items, int count, int sel) {
-    HWND h = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-                             0, 0, 200, SC(200), parent, (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
-    int i;
-    SendMessageW(h, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
-    for (i = 0; i < count; i++) SendMessageW(h, CB_ADDSTRING, 0, (LPARAM)items[i]);
-    SendMessageW(h, CB_SETCURSEL, sel, 0);
-    return h;
-}
-
-static void place(HWND h, int x, int y, int w, int ht) {
-    if (h) SetWindowPos(h, NULL, x, y, w, ht, SWP_NOZORDER | SWP_NOACTIVATE);
-}
-
-static void do_layout(int W, int H) {
-    int pad = SC(10);
-    int logH = SC(140);
-    int cfgH = SC(272);
-    int logY, cfgY, tabH, tabY;
-    RECT rc;
-    int pw, ph;
-
-    if (W < SC(700)) W = SC(700);
-    if (H < SC(520)) H = SC(520);
-
-    logY = H - pad - logH;
-    cfgY = logY - SC(14) - cfgH;
-    tabY = pad;
-    tabH = cfgY - SC(14) - tabY;
-    if (tabH < SC(140)) tabH = SC(140);
-
-    place(g_lblConfig, pad, cfgY - SC(2), W - pad * 2, SC(18));
-    place(g_tab, pad, tabY, W - pad * 2, tabH);
-    place(g_lblLog, pad, logY - SC(20), SC(300), SC(18));
-    place(g_log, pad, logY, W - pad * 2, logH);
-
-    GetClientRect(g_tab, &rc);
-    pw = rc.right;
-    ph = rc.bottom - SC(30) - SC(38);
-    if (ph < SC(60)) ph = SC(60);
-    for (int i = 0; i < 3; i++) place(g_page[i], 0, SC(30), pw, ph);
-
-    place(g_edInput, 0, 0, pw, ph);
-    place(g_btnClear, pw - SC(70), SC(6), SC(62), SC(24));
-    place(g_btnRun, SC(8), ph + SC(6), SC(120), SC(28));
-    place(g_stStatus, SC(136), ph + SC(11), SC(240), SC(20));
-    place(g_stSizes, SC(380), ph + SC(11), pw - SC(388), SC(20));
-
-    place(g_btnPick, pw / 2 - SC(90), ph / 2 - SC(56), SC(180), SC(34));
-    place(g_stFile, SC(10), ph / 2 - SC(14), pw - SC(20), SC(40));
-
-    place(g_edResult, 0, 0, pw, ph);
-    place(g_btnCopy, pw - SC(96), SC(6), SC(88), SC(24));
-
-    /* ---- 配置区：两列 ---- */
+    obf_free_result(res);
+    layout(0, 0); /* 触发重绘 + 控件显隐 */
     {
-        int colW = (W - pad * 3) / 2;
-        int c1 = pad;
-        int c2 = pad * 2 + colW;
-        int y = cfgY + SC(20);
-        int rowH = SC(24);
-        int i = 0;
-
-        place(g_chkAst, c1, y + rowH * i++, colW, SC(20));
-        place(g_edAstKw, c1, y + rowH * i++, colW, SC(21));
-        place(g_chkSimplify, c1, y + rowH * i++, colW, SC(20));
-        place(g_chkCompact, c1, y + rowH * i++, colW, SC(20));
-        place(g_chkSelfDef, c1, y + rowH * i++, colW, SC(20));
-        place(g_chkDebug, c1, y + rowH * i++, colW, SC(20));
-        place(g_chkNoConsole, c1, y + rowH * i++, colW, SC(20));
-        place(g_chkNumbers, c1, y + rowH * i++, colW, SC(20));
-        place(g_chkSplit, c1, y + rowH * i++, colW, SC(20));
-
-        i = 0;
-        place(g_lblTarget, c2, y + rowH * i, SC(80), SC(20));
-        place(g_cbTarget, c2 + SC(84), y + rowH * i++, colW - SC(84), SC(200));
-        place(g_lblNames, c2, y + rowH * i, SC(80), SC(20));
-        place(g_cbNames, c2 + SC(84), y + rowH * i++, colW - SC(84), SC(200));
-        place(g_chkDead, c2, y + rowH * i, colW - SC(76), SC(20));
-        place(g_edDead, c2 + colW - SC(72), y + rowH * i++, SC(72), SC(21));
-        place(g_chkFlatten, c2, y + rowH * i, colW - SC(76), SC(20));
-        place(g_edFlatten, c2 + colW - SC(72), y + rowH * i++, SC(72), SC(21));
-        place(g_edReservedS, c2, y + rowH * i++, colW, SC(21));
-        place(g_edReservedN, c2, y + rowH * i++, colW, SC(21));
-
-        /* 第三行左侧继续：Unicode / 重命名全局 / 域名锁定 / 预设 */
-        place(g_chkUnicode, c1, y + rowH * 9, colW, SC(20));
-        place(g_chkRenameGlobal, c1, y + rowH * 10, colW, SC(20));
-        place(g_edDomain, c1, y + rowH * 11, colW, SC(21));
-        place(g_cbPreset, c2, y + rowH * 8, colW, SC(200));
+        RECT rc;
+        GetClientRect(g_hwnd, &rc);
+        layout(rc.right, rc.bottom);
     }
 }
 
 /* ------------------------------------------------------------------ */
 /* 交互                                                                */
 /* ------------------------------------------------------------------ */
-static void set_mode(int mode) {
-    g_mode = mode;
-    for (int i = 0; i < 3; i++) ShowWindow(g_page[i], i == mode ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_btnRun, mode == 2 ? SW_HIDE : SW_SHOW);
-    ShowWindow(g_stStatus, mode == 2 ? SW_HIDE : SW_SHOW);
-    ShowWindow(g_stSizes, mode == 2 ? SW_HIDE : SW_SHOW);
-    if (mode == 0) SetFocus(g_edInput);
-}
-
-static LRESULT CALLBACK TabSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref) {
-    if (msg == WM_COMMAND && LOWORD(wp) == CTRL_BTN_RUN) {
-        start_job();
-        return 0;
-    }
-    return DefSubclassProc(h, msg, wp, lp);
+static void apply_preset(int idx) {
+    int minimal = (idx == 1), high = (idx == 2);
+    uic_check(g_chkCompact, 1);
+    uic_check(g_chkSimplify, minimal || idx == 0);
+    uic_check(g_chkSelfDef, high);
+    uic_check(g_chkDebug, high);
+    uic_check(g_chkNoConsole, 0);
+    uic_check(g_chkNumbers, high);
+    uic_check(g_chkSplit, high);
+    uic_check(g_chkUnicode, 0);
+    uic_check(g_chkDead, high);
+    uic_check(g_chkFlatten, high);
+    uic_check(g_chkRename, high);
+    uic_sel_set(g_cbNames, minimal ? 1 : 0);
+    log_line(minimal ? L"[信息] 已应用：极简模式（体积最小）"
+                     : high ? L"[信息] 已应用：高强度混淆"
+                            : L"[信息] 已应用：默认配置");
 }
 
 static void pick_file(void) {
@@ -746,338 +725,287 @@ static void pick_file(void) {
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
     if (GetOpenFileNameW(&ofn)) {
         lstrcpynW(g_selectedFile, file, MAX_PATH * 4 - 1);
-        SetWindowTextW(g_stFile, file);
-        log_wide(L"[信息] 已选择文件");
-        set_mode(1);
+        g_tabActive = 1;
+        log_line(L"[信息] 已选择文件");
+        {
+            RECT rc;
+            GetClientRect(g_hwnd, &rc);
+            layout(rc.right, rc.bottom);
+        }
     }
 }
 
-static void copy_text(HWND ed) {
-    wchar_t *t = edit_text(ed);
-    if (t && t[0]) {
-        int len = (int)wcslen(t);
-        HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (len + 1) * sizeof(wchar_t));
-        if (mem) {
-            memcpy(GlobalLock(mem), t, (len + 1) * sizeof(wchar_t));
-            GlobalUnlock(mem);
-            if (OpenClipboard(g_hwnd)) {
-                EmptyClipboard();
-                SetClipboardData(CF_UNICODETEXT, mem);
-                CloseClipboard();
-                log_wide(L"[信息] 已复制到剪贴板");
-            }
-        }
+/* 统计当前输入：字符数 / UTF-8 字节数 */
+static void update_stats(void) {
+    wchar_t *t = uic_get_text(g_edInput, NULL);
+    int chars = t ? (int)wcslen(t) : 0;
+    int bytes = 0;
+    if (t && chars) {
+        bytes = WideCharToMultiByte(CP_UTF8, 0, t, chars, NULL, 0, NULL, NULL);
     }
+    wsprintfW(g_sizes, L"字符数: %d  |  字节数: %d B", chars, bytes);
     free(t);
+    InvalidateRect(g_hwnd, &g_lay.action, FALSE);
 }
 
-static void apply_preset(int idx) {
-    /* 0=默认  1=极简(体积最小)  2=高强度 */
-    if (idx == 1) {
-        SendMessageW(g_chkCompact, BM_SETCHECK, BST_CHECKED, 0);
-        SendMessageW(g_chkSimplify, BM_SETCHECK, BST_CHECKED, 0);
-        SendMessageW(g_chkSelfDef, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageW(g_chkDebug, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageW(g_chkNoConsole, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageW(g_chkNumbers, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageW(g_chkSplit, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageW(g_chkUnicode, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageW(g_chkDead, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageW(g_chkFlatten, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageW(g_chkRenameGlobal, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageW(g_cbNames, CB_SETCURSEL, 1, 0);
-        log_wide(L"[信息] 已应用：极简模式（体积最小）");
-    } else if (idx == 2) {
-        SendMessageW(g_chkCompact, BM_SETCHECK, BST_CHECKED, 0);
-        SendMessageW(g_chkSelfDef, BM_SETCHECK, BST_CHECKED, 0);
-        SendMessageW(g_chkDebug, BM_SETCHECK, BST_CHECKED, 0);
-        SendMessageW(g_chkDead, BM_SETCHECK, BST_CHECKED, 0);
-        SendMessageW(g_chkFlatten, BM_SETCHECK, BST_CHECKED, 0);
-        SendMessageW(g_cbNames, CB_SETCURSEL, 0, 0);
-        log_wide(L"[信息] 已应用：高强度混淆（体积最大、性能最低）");
-    } else {
-        SendMessageW(g_chkCompact, BM_SETCHECK, BST_CHECKED, 0);
-        SendMessageW(g_chkSimplify, BM_SETCHECK, BST_CHECKED, 0);
-        SendMessageW(g_chkSelfDef, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageW(g_chkDebug, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageW(g_chkDead, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageW(g_chkFlatten, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageW(g_cbNames, CB_SETCURSEL, 0, 0);
-        log_wide(L"[信息] 已应用：默认配置");
-    }
-}
-
-static void on_done(JobResult *res) {
-    g_busy = 0;
-    EnableWindow(g_btnRun, TRUE);
-    SetWindowTextW(g_btnRun, L"开始混淆");
-
-    if (res->ok) {
-        wchar_t msg[256];
-        SetWindowTextW(g_edResult, res->code ? res->code : L"");
-        wsprintfW(msg, L"原始 %ld 字节  →  混淆后 %ld 字节", res->original_size, res->obfuscated_size);
-        SetWindowTextW(g_stSizes, msg);
-        SetWindowTextW(g_stStatus, L"混淆成功");
-        log_wide(L"[成功] 混淆完成");
-
-        if (g_mode == 1 && g_selectedFile[0]) {
-            /* 与 Electron 版一致：写到源文件同目录 <name>_obfuscated.js */
-            wchar_t out[MAX_PATH * 4];
-            wchar_t dir[MAX_PATH * 4];
-            wchar_t *dot, *slash;
-            lstrcpynW(dir, g_selectedFile, MAX_PATH * 4);
-            slash = wcsrchr(dir, L'\\');
-            dot = wcsrchr(dir, L'.');
-            if (slash && dot && dot > slash) *dot = 0;
-            wsprintfW(out, L"%s_obfuscated.js", dir);
-            if (wide_to_file(out, res->code ? res->code : L"")) {
-                wchar_t m2[MAX_PATH * 4 + 32];
-                wsprintfW(m2, L"[信息] 已写入: %s", out);
-                log_wide(m2);
-            } else {
-                log_wide(L"[错误] 结果文件写入失败（目录可能不可写）");
-            }
-        }
-        set_mode(2);
-    } else {
-        SetWindowTextW(g_stStatus, L"混淆失败");
-        log_wide(res->error ? res->error : L"[错误] 混淆失败");
-    }
-    free(res->code);
-    free(res->error);
-    free(res);
+static void show_tab(int idx) {
+    g_tabActive = idx;
+    g_mode = idx == 2 ? 0 : idx;
+    ShowWindow(g_edInput, idx == 0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_btnClear, idx == 0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_btnPick, idx == 1 ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_edResult, idx == 2 ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_btnCopy, idx == 2 ? SW_SHOW : SW_HIDE);
+    InvalidateRect(g_hwnd, NULL, FALSE);
 }
 
 /* ------------------------------------------------------------------ */
 /* 窗口过程                                                            */
 /* ------------------------------------------------------------------ */
-static void create_controls(void) {
-    const wchar_t *targetItems[] = {
-        L"Browser (浏览器)", L"Browser (无 Eval)",
-        L"Node.js (通用)", L"Node.js (纯净 - 无 Window)"};
-    const wchar_t *nameItems[] = {
-        L"hexadecimal (16 进制)", L"mangled (最短)",
-        L"mangled-shuffled", L"dictionary (字典)"};
-    const wchar_t *presetItems[] = {L"预设：默认（推荐）", L"预设：极简（体积最小）", L"预设：高强度（最慢）"};
-    TCITEMW item;
-    int i;
-    const wchar_t *tabNames[3] = {L"粘贴 JavaScript 代码", L"选择 JavaScript 文件", L"加密结果"};
-
-    g_fontUi = CreateFontW(-SC(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+static void create_fonts(void) {
+    g_fontUi = CreateFontW(-S(13), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                            CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-    g_fontBold = CreateFontW(-SC(12), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+    g_fontBold = CreateFontW(-S(13), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
                              CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-    g_fontCode = CreateFontW(-SC(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, GB2312_CHARSET, 0, 0,
+    g_fontSmall = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                              CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    g_fontTitle = CreateFontW(-S(15), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                              CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    g_fontCode = CreateFontW(-S(13), 0, 0, 0, FW_NORMAL, 0, 0, 0, GB2312_CHARSET, 0, 0,
                              CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
-    g_brLog = CreateSolidBrush(RGB(28, 28, 28));
-
-    g_lblConfig = mk(L"STATIC", L"高级参数配置", SS_LEFT, 0, CTRL_LBL_CONFIG, g_hwnd);
-    SendMessageW(g_lblConfig, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
-    g_lblLog = mk(L"STATIC", L"调试日志", SS_LEFT, 0, CTRL_LBL_LOG, g_hwnd);
-    SendMessageW(g_lblLog, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
-
-    g_tab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_TABSTOP,
-                            0, 0, 10, 10, g_hwnd, (HMENU)CTRL_TAB, GetModuleHandleW(NULL), NULL);
-    SendMessageW(g_tab, WM_SETFONT, (WPARAM)g_fontUi, TRUE);
-    ZeroMemory(&item, sizeof(item));
-    item.mask = TCIF_TEXT;
-    for (i = 0; i < 3; i++) {
-        item.pszText = (LPWSTR)tabNames[i];
-        SendMessageW(g_tab, TCM_INSERTITEMW, (WPARAM)i, (LPARAM)&item);
-    }
-
-    for (i = 0; i < 3; i++)
-        g_page[i] = CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", L"", WS_CHILD,
-                                    0, 0, 10, 10, g_tab, NULL, GetModuleHandleW(NULL), NULL);
-
-    g_edInput = mkEdit(CTRL_ED_INPUT, g_page[0], 1, 0, g_fontCode, NULL);
-    SetWindowTextW(g_edInput, L"");
-    SendMessageW(g_edInput, EM_SETLIMITTEXT, 0x7FFFFFF0, 0);
-    g_btnClear = mk(L"BUTTON", L"清空", BS_PUSHBUTTON | WS_TABSTOP, 0, CTRL_BTN_CLEAR, g_page[0]);
-
-    g_btnPick = mk(L"BUTTON", L"点击选择 JS 文件", BS_PUSHBUTTON | WS_TABSTOP, 0, CTRL_BTN_PICK, g_page[1]);
-    g_stFile = mk(L"STATIC", L"", SS_CENTER | SS_PATHELLIPSIS, 0, CTRL_ST_FILE, g_page[1]);
-
-    g_edResult = mkEdit(CTRL_ED_RESULT, g_page[2], 1, 1, g_fontCode, NULL);
-    g_btnCopy = mk(L"BUTTON", L"复制结果", BS_PUSHBUTTON | WS_TABSTOP, 0, CTRL_BTN_COPY, g_page[2]);
-
-    g_log = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                            WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
-                            0, 0, 10, 10, g_hwnd, (HMENU)CTRL_LOG, GetModuleHandleW(NULL), NULL);
-    SendMessageW(g_log, WM_SETFONT, (WPARAM)g_fontCode, TRUE);
-    SetWindowTextW(g_log, L"等待操作...\r\n");
-
-    /* ---------------- 配置区 ---------------- */
-    g_chkAst = mk(L"BUTTON", L"启用自定义 AST 规则（敏感词 / 中文替换为字典）", BS_AUTOCHECKBOX, 0, CFG_CHK_AST, g_hwnd);
-    g_edAstKw = mkEdit(CFG_ED_ASTKW, g_hwnd, 0, 0, g_fontUi, L"敏感词，逗号分隔 例：vless, uuid, password");
-    g_chkSimplify = mk(L"BUTTON", L"优化代码结构 (Simplify)", BS_AUTOCHECKBOX, 0, CFG_CHK_SIMPLIFY, g_hwnd);
-    SendMessageW(g_chkSimplify, BM_SETCHECK, BST_CHECKED, 0);
-    g_chkCompact = mk(L"BUTTON", L"紧凑代码 (Compact)", BS_AUTOCHECKBOX, 0, CFG_CHK_COMPACT, g_hwnd);
-    SendMessageW(g_chkCompact, BM_SETCHECK, BST_CHECKED, 0);
-    g_chkSelfDef = mk(L"BUTTON", L"自我保护（防格式化）", BS_AUTOCHECKBOX, 0, CFG_CHK_SELFDEF, g_hwnd);
-    g_chkDebug = mk(L"BUTTON", L"禁止控制台调试", BS_AUTOCHECKBOX, 0, CFG_CHK_DEBUG, g_hwnd);
-    g_chkNoConsole = mk(L"BUTTON", L"禁止 Console 输出", BS_AUTOCHECKBOX, 0, CFG_CHK_NOCONSOLE, g_hwnd);
-    g_chkNumbers = mk(L"BUTTON", L"数值转表达式", BS_AUTOCHECKBOX, 0, CFG_CHK_NUMBERS, g_hwnd);
-    g_chkSplit = mk(L"BUTTON", L"分割字符串", BS_AUTOCHECKBOX, 0, CFG_CHK_SPLIT, g_hwnd);
-    g_chkUnicode = mk(L"BUTTON", L"Unicode 转义", BS_AUTOCHECKBOX, 0, CFG_CHK_UNICODE, g_hwnd);
-    g_chkRenameGlobal = mk(L"BUTTON", L"重命名全局变量", BS_AUTOCHECKBOX, 0, CFG_CHK_RENAMEGLOBAL, g_hwnd);
-
-    g_lblTarget = mk(L"STATIC", L"运行环境", SS_LEFT, 0, CFG_LBL_TARGET, g_hwnd);
-    g_cbTarget = mkCombo(CFG_CB_TARGET, g_hwnd, targetItems, 4, 0);
-    g_lblNames = mk(L"STATIC", L"标识符", SS_LEFT, 0, CFG_LBL_NAMES, g_hwnd);
-    g_cbNames = mkCombo(CFG_CB_NAMES, g_hwnd, nameItems, 4, 0);
-
-    g_chkDead = mk(L"BUTTON", L"注入死代码（比例 0~1）", BS_AUTOCHECKBOX, 0, CFG_CHK_DEAD, g_hwnd);
-    g_edDead = mkEdit(CFG_ED_DEAD, g_hwnd, 0, 0, g_fontUi, L"0.4");
-    SetWindowTextW(g_edDead, L"0.4");
-    g_chkFlatten = mk(L"BUTTON", L"控制流平坦化（比例 0~1）", BS_AUTOCHECKBOX, 0, CFG_CHK_FLATTEN, g_hwnd);
-    g_edFlatten = mkEdit(CFG_ED_FLATTEN, g_hwnd, 0, 0, g_fontUi, L"0.75");
-    SetWindowTextW(g_edFlatten, L"0.75");
-    g_edReservedS = mkEdit(CFG_ED_RESERVED_S, g_hwnd, 0, 0, g_fontUi, L"保留字符串，逗号分隔（例：react, vue）");
-    g_edReservedN = mkEdit(CFG_ED_RESERVED_N, g_hwnd, 0, 0, g_fontUi, L"保留变量名，逗号分隔（例：jQuery, $）");
-    g_edDomain = mkEdit(CFG_ED_DOMAIN, g_hwnd, 0, 0, g_fontUi, L"域名锁定，逗号分隔（留空不锁，例：example.com）");
-    g_cbPreset = mkCombo(CFG_CB_PRESET, g_hwnd, presetItems, 3, 0);
-
-    /* 主操作按钮最后创建，保证浮在 Tab 内容页之上 */
-    g_stStatus = mk(L"STATIC", L"", SS_LEFT, 0, CTRL_ST_STATUS, g_tab);
-    g_stSizes = mk(L"STATIC", L"", SS_RIGHT, 0, CTRL_ST_SIZES, g_tab);
-    g_btnRun = mk(L"BUTTON", L"开始混淆", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, CTRL_BTN_RUN, g_tab);
-
-    EnableWindow(g_edAstKw, FALSE);
-    DragAcceptFiles(g_hwnd, TRUE);
-    SetWindowSubclass(g_tab, TabSubclass, 1, 0);
 }
 
-static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+static void create_children(HWND h) {
+    static const wchar_t *targets[] = {L"Browser (浏览器)", L"Browser (无 Eval)",
+                                       L"Node.js (通用)", L"Node.js (纯净-无Window)"};
+    static const wchar_t *names[] = {L"hexadecimal", L"mangled", L"mangled-shuffled", L"dictionary"};
+    static const wchar_t *presets[] = {L"默认", L"极简", L"高强度"};
+
+    ui_set_fonts(g_fontUi, g_fontBold, g_fontCode);
+    ui_set_scale(g_dpi);
+
+    g_edInput = ui_edit(h, ID_EDIT_INPUT, 1, NULL);
+    g_edResult = ui_edit(h, ID_EDIT_RESULT, 1, NULL);
+    g_btnClear = ui_button(h, ID_BTN_CLEAR, L"清空", UICBTN_GHOST);
+    g_btnCopy = ui_button(h, ID_BTN_COPY, L"复制结果", UICBTN_GHOST);
+    g_btnPick = ui_button(h, ID_BTN_PICK, L"点击选择 JS 文件", UICBTN_PRIMARY);
+    g_btnRun = ui_button(h, ID_BTN_RUN, L"混淆加密", UICBTN_PRIMARY);
+    g_log = ui_log(h, ID_LOG);
+
+    g_chkAst = ui_checkbox(h, ID_CHK_AST, L"自定义 AST 规则");
+    g_edAstKw = ui_edit(h, ID_ED_ASTKW, 0, L"敏感词，逗号分隔");
+    g_chkSimplify = ui_checkbox(h, ID_CHK_SIMPLIFY, L"优化代码结构");
+    g_chkCompact = ui_checkbox(h, ID_CHK_COMPACT, L"紧凑代码");
+    g_chkSelfDef = ui_checkbox(h, ID_CHK_SELFDEF, L"自我保护");
+    g_chkDebug = ui_checkbox(h, ID_CHK_DEBUG, L"禁止调试");
+    g_chkNoConsole = ui_checkbox(h, ID_CHK_NOCONSOLE, L"禁止 Console");
+    g_chkNumbers = ui_checkbox(h, ID_CHK_NUMBERS, L"数值转表达式");
+    g_chkSplit = ui_checkbox(h, ID_CHK_SPLIT, L"分割字符串");
+    g_chkUnicode = ui_checkbox(h, ID_CHK_UNICODE, L"Unicode 转义");
+    g_chkRename = ui_checkbox(h, ID_CHK_RENAME, L"重命名全局变量");
+    g_chkDead = ui_checkbox(h, ID_CHK_DEAD, L"注入死代码");
+    g_chkFlatten = ui_checkbox(h, ID_CHK_FLATTEN, L"控制流平坦化");
+    g_cbPreset = ui_combo(h, ID_CB_PRESET, presets, 3);
+    g_cbTarget = ui_combo(h, ID_CB_TARGET, targets, 4);
+    g_cbNames = ui_combo(h, ID_CB_NAMES, names, 4);
+    g_edDead = ui_edit(h, ID_ED_DEAD, 0, L"0.4");
+    g_edFlatten = ui_edit(h, ID_ED_FLATTEN, 0, L"0.75");
+    g_edDomain = ui_edit(h, ID_ED_DOMAIN, 0, L"域名锁定，逗号分隔（可留空）");
+    g_edReservedS = ui_edit(h, ID_ED_RESERVED_S, 0, L"保留字符串");
+    g_edReservedN = ui_edit(h, ID_ED_RESERVED_N, 0, L"保留变量名");
+
+    {
+        /* 参数区的控件放在白卡片上，底色改成白，避免出现灰色方块 */
+        HWND onPanel[] = {g_chkAst, g_edAstKw, g_chkSimplify, g_chkCompact, g_chkSelfDef,
+                          g_chkDebug, g_chkNoConsole, g_chkNumbers, g_chkSplit, g_chkUnicode,
+                          g_chkRename, g_chkDead, g_chkFlatten, g_edDead, g_edFlatten,
+                          g_edReservedS, g_edReservedN, g_edDomain, g_cbPreset, g_cbTarget,
+                          g_cbNames};
+        int k;
+        for (k = 0; k < (int)(sizeof(onPanel) / sizeof(onPanel[0])); k++)
+            ui_set_bg(onPanel[k], CLR_PANEL);
+        ui_set_bg(g_edInput, CLR_PANEL);
+        ui_set_bg(g_edResult, CLR_PANEL);
+    }
+
+    uic_set_text(g_edDead, L"0.4");
+    uic_set_text(g_edFlatten, L"0.75");
+    uic_check(g_chkSimplify, 1);
+    uic_check(g_chkCompact, 1);
+
+    show_tab(0);
+    DragAcceptFiles(h, TRUE);
+}
+
+static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE:
-            g_hwnd = hwnd;
-            create_controls();
-            set_mode(0);
+            g_hwnd = h;
+            create_fonts();
+            create_children(h);
+            obf_set_callbacks(on_engine_log, on_engine_done);
+            update_stats();
+            log_line(L"[INFO] 工具已启动，引擎：javascript-obfuscator (QuickJS 内嵌)");
+            log_line(L"[INFO] 等待用户输入 JavaScript 代码...");
             return 0;
 
         case WM_SIZE:
-            do_layout(LOWORD(lp), HIWORD(lp));
+            if (g_edInput) layout(LOWORD(lp), HIWORD(lp));
             return 0;
 
         case WM_GETMINMAXINFO: {
-            MINMAXINFO *mmi = (MINMAXINFO *)lp;
-            mmi->ptMinTrackSize.x = SC(820);
-            mmi->ptMinTrackSize.y = SC(600);
+            MINMAXINFO *m = (MINMAXINFO *)lp;
+            m->ptMinTrackSize.x = S(940);
+            m->ptMinTrackSize.y = S(760);
             return 0;
         }
 
-        case WM_NOTIFY: {
-            LPNMHDR nh = (LPNMHDR)lp;
-            if (nh->hwndFrom == g_tab && nh->code == TCN_SELCHANGE) {
-                set_mode((int)SendMessageW(g_tab, TCM_GETCURSEL, 0, 0));
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(h, &ps);
+            RECT rc;
+            HDC mem;
+            HBITMAP bmp, old;
+            GetClientRect(h, &rc);
+            mem = CreateCompatibleDC(dc);
+            bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+            old = (HBITMAP)SelectObject(mem, bmp);
+            draw_window(mem, rc.right, rc.bottom);
+            BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            EndPaint(h, &ps);
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            int idx = -1;
+            if (PtInRect(&g_lay.tab, pt)) {
+                int w = (g_lay.tab.right - g_lay.tab.left) / 3;
+                idx = (pt.x - g_lay.tab.left) / (w ? w : 1);
+                if (idx > 2) idx = 2;
+            }
+            if (idx != g_tabHover) {
+                g_tabHover = idx;
+                InvalidateRect(h, &g_lay.tab, FALSE);
+            }
+            {
+                TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, h, 0};
+                TrackMouseEvent(&tme);
             }
             return 0;
         }
 
-        case WM_DROPFILES: {
-            wchar_t file[MAX_PATH * 2];
-            HDROP drop = (HDROP)wp;
-            if (DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0) > 0 &&
-                DragQueryFileW(drop, 0, file, MAX_PATH * 2)) {
-                lstrcpynW(g_selectedFile, file, MAX_PATH * 4 - 1);
-                SetWindowTextW(g_stFile, file);
-                set_mode(1);
-                log_wide(L"[信息] 已载入拖入的文件");
+        case WM_MOUSELEAVE:
+            if (g_tabHover != -1) {
+                g_tabHover = -1;
+                InvalidateRect(h, &g_lay.tab, FALSE);
             }
-            DragFinish(drop);
+            return 0;
+
+        case WM_LBUTTONDOWN: {
+            POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            if (PtInRect(&g_lay.tab, pt)) {
+                int w = (g_lay.tab.right - g_lay.tab.left) / 3;
+                int idx = (pt.x - g_lay.tab.left) / (w ? w : 1);
+                if (idx > 2) idx = 2;
+                show_tab(idx);
+            }
             return 0;
         }
+
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT) {
+                POINT pt;
+                GetCursorPos(&pt);
+                ScreenToClient(h, &pt);
+                if (PtInRect(&g_lay.tab, pt)) {
+                    SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_HAND));
+                    return TRUE;
+                }
+            }
+            break;
 
         case WM_COMMAND: {
             int id = LOWORD(wp);
             int code = HIWORD(wp);
-            switch (id) {
-                case CTRL_BTN_CLEAR:
-                    SetWindowTextW(g_edInput, L"");
-                    SetFocus(g_edInput);
-                    break;
-                case CTRL_BTN_PICK:
-                    pick_file();
-                    break;
-                case CTRL_BTN_COPY:
-                    copy_text(g_edResult);
-                    break;
-                case CTRL_BTN_RUN:
-                    start_job();
-                    break;
-                case CFG_CHK_AST:
-                    EnableWindow(g_edAstKw, is_checked(g_chkAst));
-                    break;
-                case CFG_CB_PRESET:
-                    if (code == CBN_SELCHANGE) apply_preset(combo_index(g_cbPreset));
-                    break;
+            if (id == ID_BTN_RUN) {
+                start_job();
+            } else if (id == ID_BTN_CLEAR) {
+                uic_set_text(g_edInput, L"");
+                log_line(L"[信息] 已清空源码输入区");
+            } else if (id == ID_BTN_PICK) {
+                pick_file();
+            } else if (id == ID_BTN_COPY) {
+                wchar_t *t = uic_get_text(g_edResult, NULL);
+                if (t && t[0]) {
+                    int len = (int)wcslen(t);
+                    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (len + 1) * sizeof(wchar_t));
+                    if (mem) {
+                        memcpy(GlobalLock(mem), t, (len + 1) * sizeof(wchar_t));
+                        GlobalUnlock(mem);
+                        if (OpenClipboard(h)) {
+                            EmptyClipboard();
+                            SetClipboardData(CF_UNICODETEXT, mem);
+                            CloseClipboard();
+                            log_line(L"[信息] 结果已复制到剪贴板");
+                        }
+                    }
+                } else {
+                    log_line(L"[警告] 结果区为空");
+                }
+                free(t);
+            } else if (id == ID_EDIT_INPUT && code == EN_CHANGE) {
+                update_stats();
+            } else if (id == ID_CHK_AST) {
+                uic_enable(g_edAstKw, uic_checked(g_chkAst));
+            } else if (id == ID_CB_PRESET && code == CBN_SELCHANGE) {
+                apply_preset(uic_sel(g_cbPreset));
             }
             return 0;
         }
 
         case WM_APP_LOG: {
-            wchar_t *text = (wchar_t *)lp;
-            int total = GetWindowTextLengthW(g_log);
-            int add = (int)wcslen(text) + 2;
-            wchar_t *merged = (wchar_t *)malloc(((size_t)total + add + 1) * sizeof(wchar_t));
-            if (merged) {
-                GetWindowTextW(g_log, merged, total + 1);
-                lstrcatW(merged, text);
-                lstrcatW(merged, L"\r\n");
-                /* 日志太长时截掉前半段，避免 EDIT 控件越来越慢 */
-                if ((int)wcslen(merged) > 200000) {
-                    wchar_t *tail = merged + wcslen(merged) - 120000;
-                    while (*tail && *tail != L'\n') tail++;
-                    if (*tail) tail++;
-                    SetWindowTextW(g_log, tail);
-                } else {
-                    SetWindowTextW(g_log, merged);
-                }
-                free(merged);
-            }
-            SendMessageW(g_log, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
-            SendMessageW(g_log, EM_SCROLLCARET, 0, 0);
-            free(text);
+            wchar_t *t = (wchar_t *)lp;
+            uic_append_log(g_log, t, 0);
+            free(t);
             return 0;
         }
 
         case WM_APP_DONE:
-            on_done((JobResult *)lp);
+            finish_job((ObfResult *)lp);
             return 0;
 
-        case WM_CTLCOLORSTATIC:
-            if ((HWND)lp == g_log) {
-                SetBkColor((HDC)wp, RGB(28, 28, 28));
-                SetTextColor((HDC)wp, RGB(120, 220, 140));
-                return (LRESULT)g_brLog;
+        case WM_DROPFILES: {
+            wchar_t file[MAX_PATH * 2];
+            HDROP d = (HDROP)wp;
+            if (DragQueryFileW(d, 0, file, MAX_PATH * 2)) {
+                lstrcpynW(g_selectedFile, file, MAX_PATH * 4 - 1);
+                g_dragOver = 0;
+                show_tab(1);
+                log_line(L"[信息] 已载入拖入的文件");
             }
-            return (LRESULT)GetStockObject(WHITE_BRUSH);
-
-        case WM_CTLCOLOREDIT:
-            if ((HWND)lp == g_log) {
-                SetBkColor((HDC)wp, RGB(28, 28, 28));
-                SetTextColor((HDC)wp, RGB(120, 220, 140));
-                return (LRESULT)g_brLog;
-            }
+            DragFinish(d);
+            InvalidateRect(h, NULL, FALSE);
             return 0;
+        }
 
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
     }
-    return DefWindowProcW(hwnd, msg, wp, lp);
+    return DefWindowProcW(h, msg, wp, lp);
 }
 
-int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show) {
-    INITCOMMONCONTROLSEX icc;
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
     WNDCLASSEXW wc;
     HDC screen;
-    HRESULT hrOle;
-
-    icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_TAB_CLASSES | ICC_STANDARD_CLASSES;
-    InitCommonControlsEx(&icc);
+    MSG m;
 
     screen = GetDC(NULL);
     if (screen) {
@@ -1091,33 +1019,27 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmdline, int show) {
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = inst;
-    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wc.hbrBackground = NULL;
     wc.lpszClassName = L"ObfuscatorGuiWnd";
     wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
     wc.hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
-                                   SC(16), SC(16), LR_DEFAULTCOLOR);
-    if (!wc.hIcon) wc.hIcon = LoadIconW(NULL, IDI_APPLICATION);
-    if (!wc.hIconSm) wc.hIconSm = LoadIconW(NULL, IDI_APPLICATION);
+                                   S(16), S(16), LR_DEFAULTCOLOR);
+    if (!wc.hIcon) wc.hIcon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
     RegisterClassExW(&wc);
 
-    hrOle = OleInitialize(NULL); /* 仅为了拖放与富编辑，失败也继续 */
-    (void)hrOle;
+    OleInitialize(NULL);
 
     g_hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, APP_TITLE,
                              WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                             CW_USEDEFAULT, CW_USEDEFAULT, SC(1000), SC(800),
+                             CW_USEDEFAULT, CW_USEDEFAULT, S(1120), S(880),
                              NULL, NULL, inst, NULL);
     if (!g_hwnd) return 1;
 
     ShowWindow(g_hwnd, show);
     UpdateWindow(g_hwnd);
 
-    for (;;) {
-        MSG m;
-        int r = GetMessageW(&m, NULL, 0, 0);
-        if (r <= 0) break;
-        if (IsDialogMessageW(g_hwnd, &m)) continue;
+    while (GetMessageW(&m, NULL, 0, 0) > 0) {
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
