@@ -52,4 +52,9 @@ int uic_sel(HWND h);
 void uic_sel_set(HWND h, int i);
 void uic_enable(HWND h, int on);
 
+/* 下拉列表状态（供主窗口做“点外部关闭”） */
+int ui_popup_visible(void);
+int ui_popup_hit(POINT screenPt); /* 屏幕坐标是否落在展开的列表上 */
+void ui_popup_close(void);
+
 #endif

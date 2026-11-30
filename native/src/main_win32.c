@@ -910,6 +910,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_LBUTTONDOWN: {
             POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            /* 下拉列表展开时，点到列表外面就先收起，不把这次点击继续传下去 */
+            if (ui_popup_visible()) {
+                POINT sp;
+                GetCursorPos(&sp);
+                if (!ui_popup_hit(sp)) {
+                    ui_popup_close();
+                    return 0;
+                }
+            }
             if (PtInRect(&g_lay.tab, pt)) {
                 int w = (g_lay.tab.right - g_lay.tab.left) / 3;
                 int idx = (pt.x - g_lay.tab.left) / (w ? w : 1);
@@ -918,6 +927,17 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+
+        case WM_PARENTNOTIFY:
+            /* 子控件被点击时也能收起展开的下拉列表 */
+            if (LOWORD(wp) == WM_LBUTTONDOWN && ui_popup_visible()) {
+                POINT sp;
+                GetCursorPos(&sp); /* lParam 的坐标系随子窗口而变，直接用屏幕坐标 */
+                if (!ui_popup_hit(sp)) {
+                    ui_popup_close();
+                }
+            }
+            break;
 
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT) {

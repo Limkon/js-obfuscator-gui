@@ -360,6 +360,23 @@ static void popup_paint(HWND h, PopupState *ps) {
     EndPaint(h, &p);
 }
 
+static void combo_commit(PopupState *ps, int idx);
+
+static void combo_close(void) {
+    PopupState *ps = g_popup;
+    if (!ps) return;
+    g_popup = NULL;
+    if (ps->popup) {
+        DestroyWindow(ps->popup); /* WM_DESTROY 只断开 GWLP_USERDATA */
+        ps->popup = NULL;
+    }
+    if (ps->ctl) {
+        ps->ctl->pressed = 0;
+        if (ps->owner) InvalidateRect(ps->owner, NULL, TRUE);
+    }
+    free(ps);
+}
+
 static LRESULT CALLBACK PopupProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     PopupState *ps = (PopupState *)GetWindowLongPtrW(h, GWLP_USERDATA);
     switch (msg) {
@@ -383,63 +400,153 @@ static LRESULT CALLBACK PopupProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (ps) {
                 int idx = (GET_Y_LPARAM(lp) - 1) / ps->itemH;
                 if (idx >= 0 && idx < ps->ctl->itemCount) {
-                    ps->ctl->sel = idx;
-                    InvalidateRect(ps->owner, NULL, TRUE);
-                    SendMessageW(GetParent(ps->owner), WM_COMMAND,
-                                 MAKEWPARAM(ps->ctl->id, CBN_SELCHANGE), (LPARAM)ps->owner);
+                    combo_commit(ps, idx);
                 }
-                DestroyWindow(h);
+                combo_close();
             }
             return 0;
         case WM_KILLFOCUS:
-            DestroyWindow(h);
             return 0;
+        case WM_MOUSEWHEEL:
+        case WM_KEYDOWN:
+            if (ps) {
+                if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
+                    combo_close();
+                    return 0;
+                }
+                if (msg == WM_KEYDOWN && wp == VK_RETURN) {
+                    combo_commit(ps, ps->hover);
+                    combo_close();
+                    return 0;
+                }
+                if (wp == VK_UP) {
+                    ps->hover = ps->hover > 0 ? ps->hover - 1 : 0;
+                    InvalidateRect(h, NULL, FALSE);
+                } else if (wp == VK_DOWN) {
+                    ps->hover = ps->hover + 1 < ps->ctl->itemCount ? ps->hover + 1 : ps->hover;
+                    InvalidateRect(h, NULL, FALSE);
+                }
+                return 0;
+            }
+            break;
         case WM_PAINT:
             if (ps) popup_paint(h, ps);
             return 0;
         case WM_DESTROY:
-            if (ps) {
-                ps->ctl->pressed = 0;
-                InvalidateRect(ps->owner, NULL, TRUE);
-                free(ps);
-            }
-            g_popup = NULL;
+            /* 生命周期由 combo_close() 统一管理，这里只断开引用 */
+            SetWindowLongPtrW(h, GWLP_USERDATA, 0);
             return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
 
 static void open_combo_popup(HWND owner, UiControl *c) {
-    RECT rc, wr;
+    RECT rc;
     HWND pop;
     PopupState *ps;
     int itemH = S(26);
     int h;
-    if (g_popup) DestroyWindow(g_popup->popup);
+    int x, y;
+
+    if (g_popup) combo_close();
+    if (!c->itemCount) return;
 
     GetWindowRect(owner, &rc);
-    GetClientRect(owner, &wr);
-    (void)wr;
     h = c->itemCount * itemH + 2;
 
-    pop = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, UIC_POPUP_CLASS, L"",
-                          WS_POPUP | WS_BORDER, rc.left, rc.bottom,
-                          rc.right - rc.left, h, owner, NULL, GetModuleHandleW(NULL), NULL);
+    /* 用「主窗口的子窗口」而不是置顶 popup：
+       Win7 上 popup + SetCapture 的组合很容易被别的窗口抢走捕获，
+       表现就是列表一闪而过或干脆不出现。子窗口天然跟随主窗口，
+       不需要焦点、不需要捕获、也不会被任务栏切换影响。 */
     {
-        PopupState *tmp = (PopupState *)calloc(1, sizeof(PopupState));
-        tmp->owner = owner;
-        tmp->popup = pop;
-        tmp->ctl = c;
-        tmp->sel = c->sel;
-        tmp->hover = c->sel;
-        tmp->itemH = itemH;
-        ps = tmp;
+        HWND parent = GetParent(owner);
+        POINT pt = {rc.left, rc.bottom};
+        ScreenToClient(parent, &pt);
+        x = pt.x;
+        y = pt.y + 2;
+
+        /* 下方空间不足时向上展开 */
+        {
+            RECT prc;
+            GetClientRect(parent, &prc);
+            if (y + h > prc.bottom) {
+                POINT up = {rc.left, rc.top};
+                ScreenToClient(parent, &up);
+                y = up.y - h - 2;
+                if (y < 0) y = 0;
+            }
+            if (x + (rc.right - rc.left) > prc.right) x = prc.right - (rc.right - rc.left);
+            if (x < 0) x = 0;
+        }
+
+        pop = CreateWindowExW(WS_EX_TOOLWINDOW, UIC_POPUP_CLASS, L"",
+                              WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                              x, y, rc.right - rc.left, h, parent, NULL,
+                              GetModuleHandleW(NULL), NULL);
     }
+    if (!pop) return;
+
+    ps = (PopupState *)calloc(1, sizeof(PopupState));
+    ps->owner = owner;
+    ps->popup = pop;
+    ps->ctl = c;
+    ps->sel = c->sel;
+    ps->hover = c->sel;
+    ps->itemH = itemH;
     SetWindowLongPtrW(pop, GWLP_USERDATA, (LONG_PTR)ps);
+
+    c->pressed = 1;
     g_popup = ps;
-    ShowWindow(pop, SW_SHOWNA);
-    SetFocus(pop);
+    SetWindowPos(pop, HWND_TOP, x, y, rc.right - rc.left, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(pop, NULL, TRUE);
+    UpdateWindow(pop);
+}
+
+/* 兜底：子窗口方案失败时用系统菜单弹出，保证一定能选 */
+static int combo_popup_menu(HWND owner, UiControl *c) {
+    HMENU menu;
+    POINT pt;
+    RECT rc;
+    int i, cmd;
+
+    if (!c->itemCount) return 0;
+    menu = CreatePopupMenu();
+    if (!menu) return 0;
+    for (i = 0; i < c->itemCount; i++) {
+        AppendMenuW(menu, MF_STRING | (i == c->sel ? MF_CHECKED : 0), (UINT_PTR)(i + 1), c->items[i]);
+    }
+    GetWindowRect(owner, &rc);
+    pt.x = rc.left;
+    pt.y = rc.bottom;
+    SetForegroundWindow(GetParent(owner));
+    cmd = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON,
+                              pt.x, pt.y, 0, GetParent(owner), NULL);
+    DestroyMenu(menu);
+    if (cmd > 0) {
+        c->sel = cmd - 1;
+        c->pressed = 0;
+        InvalidateRect(owner, NULL, TRUE);
+        SendMessageW(GetParent(owner), WM_COMMAND,
+                     MAKEWPARAM(c->id, CBN_SELCHANGE), (LPARAM)owner);
+        return 1;
+    }
+    c->pressed = 0;
+    InvalidateRect(owner, NULL, TRUE);
+    return 0;
+}
+
+/* 选中某一项：更新值、通知父窗口、立刻重绘组合框 */
+static void combo_commit(PopupState *ps, int idx) {
+    UiControl *c;
+    if (!ps || !ps->ctl) return;
+    c = ps->ctl;
+    if (idx < 0 || idx >= c->itemCount) return;
+    c->sel = idx;
+    c->pressed = 0;
+    InvalidateRect(ps->owner, NULL, TRUE);
+    UpdateWindow(ps->owner);
+    SendMessageW(GetParent(ps->owner), WM_COMMAND,
+                 MAKEWPARAM(c->id, CBN_SELCHANGE), (LPARAM)ps->owner);
 }
 
 /* ================================================================== */
@@ -477,12 +584,21 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONDOWN:
             if (c) {
                 SetFocus(h);
+                /* 点的是别的控件 -> 关掉展开中的列表 */
+                if (g_popup && g_popup->owner != h) combo_close();
                 if (c->kind == UIC_BUTTON || c->kind == UIC_CHECKBOX) {
                     c->pressed = 1;
                     InvalidateRect(h, NULL, FALSE);
                 } else if (c->kind == UIC_COMBO) {
-                    c->pressed = 1;
-                    open_combo_popup(h, c);
+                    if (g_popup && g_popup->owner == h) {
+                        combo_close();
+                    } else {
+                        c->pressed = 1;
+                        InvalidateRect(h, NULL, FALSE);
+                        UpdateWindow(h);
+                        open_combo_popup(h, c);
+                        if (!g_popup) combo_popup_menu(h, c); /* 兜底路径 */
+                    }
                 } else if (c->kind == UIC_EDIT && !c->child) {
                     SetFocus(h);
                 }
@@ -523,6 +639,24 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_KEYDOWN:
+            if (c && c->kind == UIC_COMBO) {
+                if (wp == VK_RETURN || wp == VK_SPACE || wp == VK_F4) {
+                    open_combo_popup(h, c);
+                    return 0;
+                }
+                if (wp == VK_UP && c->sel > 0) {
+                    c->sel--;
+                    InvalidateRect(h, NULL, FALSE);
+                    SendMessageW(GetParent(h), WM_COMMAND, MAKEWPARAM(c->id, CBN_SELCHANGE), (LPARAM)h);
+                    return 0;
+                }
+                if (wp == VK_DOWN && c->sel + 1 < c->itemCount) {
+                    c->sel++;
+                    InvalidateRect(h, NULL, FALSE);
+                    SendMessageW(GetParent(h), WM_COMMAND, MAKEWPARAM(c->id, CBN_SELCHANGE), (LPARAM)h);
+                    return 0;
+                }
+            }
             if (c && c->kind == UIC_EDIT && !c->child) {
                 if (wp == VK_BACK) {
                     int n = (int)wcslen(c->text);
@@ -725,3 +859,14 @@ void uic_check(HWND h, int on) { SendMessageW(h, UICM_SETCHECK, (WPARAM)(on ? 1 
 int uic_sel(HWND h) { return (int)SendMessageW(h, UICM_GETCURSEL, 0, 0); }
 void uic_sel_set(HWND h, int i) { SendMessageW(h, UICM_SETCURSEL, (WPARAM)i, 0); }
 void uic_enable(HWND h, int on) { EnableWindow(h, on ? TRUE : FALSE); }
+
+int ui_popup_visible(void) { return g_popup != NULL; }
+
+void ui_popup_close(void) { combo_close(); }
+
+int ui_popup_hit(POINT screenPt) {
+    RECT rc;
+    if (!g_popup || !g_popup->popup) return 0;
+    GetWindowRect(g_popup->popup, &rc);
+    return PtInRect(&rc, screenPt) ? 1 : 0;
+}
