@@ -398,6 +398,14 @@ void obf_run_job(ObfJob *job) {
 
     /* 与 CreateThread 申请的栈配合：QuickJS 内部上限 < 线程栈上限 */
     JS_SetMaxStackSize(rt, 6 * 1024 * 1024);
+#if defined(_WIN64) || defined(__x86_64__) || defined(__aarch64__) || (defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 8)
+    /* 64 位：给足空间，主要防止异常输入把内存吃爆 */
+    JS_SetMemoryLimit(rt, (size_t)1024 * 1024 * 1024);   /* 1 GB */
+#else
+    /* 32 位地址空间只有 2 GB：留出余量给系统与界面，
+       超限时 QuickJS 抛 OutOfMemory（可恢复），而不是让整机失去响应。 */
+    JS_SetMemoryLimit(rt, (size_t)640 * 1024 * 1024);    /* 640 MB */
+#endif
     ctx = JS_NewContext(rt);
 
     global = JS_GetGlobalObject(ctx);

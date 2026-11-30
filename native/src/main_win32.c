@@ -109,6 +109,7 @@ static wchar_t g_status[256] = L"";
 static wchar_t g_sizes[256] = L"";
 static int g_statusOk = 1;
 static int g_busy = 0;
+static DWORD g_jobStart = 0;
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -887,6 +888,8 @@ static void start_job(void) {
     job->file_path = g_selectedFile[0] ? _wcsdup(g_selectedFile) : NULL;
 
     g_busy = 1;
+    g_jobStart = GetTickCount();
+    SetTimer(g_hwnd, 2, 500, NULL);   /* 混淆耗时提示 */
     lstrcpynW(g_status, L"正在混淆，请稍候…", 255);
     g_statusOk = 1;
     g_sizes[0] = 0;
@@ -915,6 +918,7 @@ static void on_engine_done(ObfResult *res) {
 
 static void finish_job(ObfResult *res) {
     g_busy = 0;
+    KillTimer(g_hwnd, 2);
     uic_set_text(g_btnRun, L"混淆加密");
     EnableWindow(g_btnRun, TRUE);
     if (res->ok) {
@@ -1307,6 +1311,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_TIMER:
+            if (wp == 2) {
+                /* 长时间混淆时让用户看到「还在跑」，而不是以为卡死 */
+                if (g_busy && g_jobStart) {
+                    DWORD sec = (GetTickCount() - g_jobStart) / 1000;
+                    wsprintfW(g_status, L"正在混淆，已用时 %lu 秒，请稍候…", (unsigned long)sec);
+                    InvalidateRect(h, &g_lay.action, FALSE);
+                }
+                return 0;
+            }
             if (wp == 1) {
                 POINT sp;
                 HWND under;

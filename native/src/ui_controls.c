@@ -41,6 +41,7 @@ typedef struct UiControl {
     int cellH, cellW;
     COLORREF bg;
     wchar_t hint[256];       /* “?” 气泡的提示文字（空则不画） */
+    wchar_t *fullText;       /* 多行框的真实文本（显示用的可能是软换行版本） */
 } UiControl;
 
 /* 安全取控件：先确认窗口类名，避免把别的窗口的 USERDATA 当 UiControl 解引用 */
@@ -128,6 +129,7 @@ static void log_append(UiControl *c, const wchar_t *line, int tone) {
 /* 绘制                                                                */
 /* ================================================================== */
 static wchar_t *edit_child_text(HWND child);
+static wchar_t *soft_wrap(const wchar_t *src);
 static RECT draw_hint_bubble(HDC dc, UiControl *c, int textX, int textRight, RECT rc);
 
 static void draw_checkbox(HDC dc, UiControl *c, RECT rc) {
@@ -719,6 +721,7 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 free(c->items);
                 free(c->logBuf);
                 free(c->logTones);
+                free(c->fullText);
                 free(c);
                 SetWindowLongPtrW(h, GWLP_USERDATA, 0);
             }
@@ -858,10 +861,22 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 if (c->child) {
                     /* 多行编辑框：内容必须整体交给真实 EDIT。
                        绝不能先截断到 c->text（512 字符），否则大段混淆结果会被
-                       砍成几百字节 —— 这正是「输出只有 499 字节」的原因。 */
+                       砍成几百字节 —— 这正是「输出只有 499 字节」的原因。
+                       同时做软换行，避免 36 万字符单行导致 EDIT 布局卡死。 */
+                    wchar_t *wrapped;
                     if (!src) src = L"";
                     c->text[0] = 0;              /* 单行镜像不再保存长文本 */
-                    SetWindowTextW(c->child, src);
+                    free(c->fullText);
+                    c->fullText = _wcsdup(src);  /* 真实文本，供复制/落盘使用 */
+                    wrapped = soft_wrap(src);
+                    /* 关掉重绘再灌入：否则 EDIT 会对 36 万字符逐次重排并刷新，
+                       界面在这几秒内完全不响应（用户看到的就是「无响应」）。 */
+                    SendMessageW(c->child, WM_SETREDRAW, FALSE, 0);
+                    SetWindowTextW(c->child, wrapped ? wrapped : src);
+                    SendMessageW(c->child, EM_SETSEL, 0, 0);   /* 光标回开头 */
+                    SendMessageW(c->child, WM_SETREDRAW, TRUE, 0);
+                    InvalidateRect(c->child, NULL, TRUE);
+                    free(wrapped);
                     InvalidateRect(h, NULL, FALSE);
                     return 1;
                 }
@@ -871,7 +886,11 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 1;
         case UICM_GETTEXT:
             if (!c) return 0;
-            if (c->child) return (LRESULT)edit_child_text(c->child);
+            if (c->child) {
+                /* 有软换行时不能把显示文本返回给调用方（会插入多余换行） */
+                if (c->fullText) return (LRESULT)_wcsdup(c->fullText);
+                return (LRESULT)edit_child_text(c->child);
+            }
             return (LRESULT)_wcsdup(c->text);
         case UICM_SETCHECK:
             if (c) { c->checked = (int)wp ? 1 : 0; InvalidateRect(h, NULL, FALSE); }
@@ -973,8 +992,9 @@ HWND ui_edit(HWND parent, int id, int multiline, const wchar_t *cue) {
     if (cue) lstrcpynW(c->cue, cue, 120);
     if (multiline) {
         c->child = CreateWindowExW(0, L"EDIT", L"",
-                                   WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE |
-                                       ES_AUTOVSCROLL | ES_WANTRETURN,
+                                   WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL |
+                                       ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL |
+                                       ES_WANTRETURN | ES_NOHIDESEL,
                                    0, 0, 10, 10, h, (HMENU)(INT_PTR)(id + 9000),
                                    GetModuleHandleW(NULL), NULL);
         SendMessageW(c->child, WM_SETFONT, (WPARAM)g_fontCode, TRUE);
@@ -1026,6 +1046,28 @@ void uic_set_text(HWND h, const wchar_t *text) {
     SendMessageW(h, UICM_SETTEXT, 0, (LPARAM)text);
 }
 
+/* 超长单行会让 EDIT 的布局计算变得极慢甚至无响应。
+   这里给「显示用」的文本插入软换行（只影响显示，不改语义），
+   并把长度压到可控范围；真正的结果始终由引擎写盘/复制保持原样。 */
+#define EDIT_SOFT_WRAP 4000
+static wchar_t *soft_wrap(const wchar_t *src) {
+    size_t n, i, o = 0, col = 0;
+    wchar_t *out;
+    size_t extra;
+    if (!src) return NULL;
+    n = wcslen(src);
+    extra = n / EDIT_SOFT_WRAP + 2;
+    out = (wchar_t *)malloc((n + extra + 1) * sizeof(wchar_t));
+    if (!out) return NULL;
+    for (i = 0; i < n; i++) {
+        out[o++] = src[i];
+        if (src[i] == L'\n') { col = 0; continue; }
+        if (++col >= EDIT_SOFT_WRAP) { out[o++] = L'\n'; col = 0; }
+    }
+    out[o] = 0;
+    return out;
+}
+
 /* 从多行 EDIT 完整读取文本。
    GetWindowText 对「其他进程的窗口」有 32KB 限制，这里统一用 WM_GETTEXT
    显式给出缓冲区长度，避免大文件被悄悄截断。 */
@@ -1046,7 +1088,7 @@ wchar_t *uic_get_text(HWND h, int *len) {
     wchar_t *s;
     UiControl *c = ctl_of(h);
     if (c && c->child) {
-        s = edit_child_text(c->child);
+        s = c->fullText ? _wcsdup(c->fullText) : edit_child_text(c->child);
     } else {
         s = _wcsdup(c ? c->text : L"");
     }
