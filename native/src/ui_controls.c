@@ -93,12 +93,19 @@ static UiControl *ctl_of(HWND h);
 static void log_ensure(UiControl *c, int need) {
     if (!c) return;
     if (c->logCap == 0 || !c->logBuf) log_reset(c);
+    if (need < 0) return;
     if (c->logLen + need + 2 > c->logCap) {
-        int newCap = (c->logLen + need + 2) * 2;
-        wchar_t *nb = (wchar_t *)realloc(c->logBuf, (size_t)newCap * sizeof(wchar_t));
+        /* 用 long long 计算：int 下 (logLen+need+2)*2 在接近 1G 时会回绕成负数，
+           随后 realloc 收到巨大的 size_t，直接失败或行为未定义。 */
+        long long want = (long long)c->logLen + need + 2;
+        long long cap = want * 2;
+        wchar_t *nb;
+        if (cap > 8LL * 1024 * 1024) cap = 8LL * 1024 * 1024;   /* 日志上限 8M 字符 */
+        if (want > cap) return;                                  /* 单条日志就超上限：丢弃 */
+        nb = (wchar_t *)realloc(c->logBuf, (size_t)cap * sizeof(wchar_t));
         if (!nb) return;              /* 分配失败就丢弃这条日志，绝不越界写 */
         c->logBuf = nb;
-        c->logCap = newCap;
+        c->logCap = (int)cap;
     }
     /* 行数过多时丢掉前 1/3，防止越来越慢 */
     if (c->logLen > 120000) {
@@ -348,6 +355,17 @@ static void draw_combo(HDC dc, UiControl *c, RECT rc) {
     }
 }
 
+/* 在长度为 len 的行内查找子串，绝不越过行尾 */
+static int wline_has(const wchar_t *p, int len, const wchar_t *needle) {
+    int nlen = (int)wcslen(needle);
+    int i;
+    if (!p || !needle || nlen <= 0 || len < nlen) return 0;
+    for (i = 0; i + nlen <= len; i++) {
+        if (p[i] == needle[0] && wcsncmp(p + i, needle, (size_t)nlen) == 0) return 1;
+    }
+    return 0;
+}
+
 static void draw_log(HDC dc, UiControl *c, RECT rc) {
     RECT r = rc;
     HBRUSH br = CreateSolidBrush(CLR_LOG_BG);
@@ -391,12 +409,15 @@ static void draw_log(HDC dc, UiControl *c, RECT rc) {
             int len = nl ? (int)(nl - p) : (int)(c->logBuf + c->logLen - p);
             if (len > 0) {
                 COLORREF col = CLR_LOG_TEXT;
+                /* 只在当前行的 len 个字符内找标记：用 wcsstr 会一直扫到整个
+                   日志缓冲的结尾，甚至扫过 logLen（缓冲尾部虽有一个 NUL，
+                   但后续日志随时可能被追加覆盖，属于读到了不该读的内容）。 */
                 if (p[0] == L'[') {
-                    if (wcsstr(p, L"[错误]") || wcsstr(p, L"!!!!")) col = CLR_LOG_ERR;
-                    else if (wcsstr(p, L"[警告]")) col = CLR_LOG_WARN;
-                    else if (wcsstr(p, L"[信息]") || wcsstr(p, L"[成功]")) col = CLR_LOG_INFO;
+                    if (wline_has(p, len, L"[错误]") || wline_has(p, len, L"!!!!")) col = CLR_LOG_ERR;
+                    else if (wline_has(p, len, L"[警告]")) col = CLR_LOG_WARN;
+                    else if (wline_has(p, len, L"[信息]") || wline_has(p, len, L"[成功]")) col = CLR_LOG_INFO;
                 }
-                if (wcsncmp(p, L">>>", 3) == 0) col = CLR_LOG_INFO;
+                if (len >= 3 && wcsncmp(p, L">>>", 3) == 0) col = CLR_LOG_INFO;
                 /* 用 ui_text_sel 显式给长度：日志块不是 NUL 结尾，绝不能当 C 字符串用 */
                 ui_text_sel(dc, r.left + S(10), y, p, len, col, g_fontCode);
             }
@@ -957,6 +978,7 @@ static HWND create(int kind, HWND parent, int id, const wchar_t *text) {
     HWND h;
     ensure_class();
     c = (UiControl *)calloc(1, sizeof(UiControl));
+    if (!c) return NULL;                  /* 内存耗尽：返回 NULL，调用方需检查 */
     c->kind = kind;
     c->id = id;
     c->dpi = g_dpi;
@@ -967,6 +989,12 @@ static HWND create(int kind, HWND parent, int id, const wchar_t *text) {
     h = CreateWindowExW(0, UIC_CLASS, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
                         0, 0, 100, 24, parent, (HMENU)(INT_PTR)id,
                         GetModuleHandleW(NULL), c);
+    if (!h) {
+        /* 窗口创建失败：WM_NCDESTROY 不会触发，c 一定还没被接管，直接释放。
+           成功情况下 c 的所有权已交给窗口过程，由 WM_NCDESTROY 释放。 */
+        free(c);
+        return NULL;
+    }
     return h;
 }
 
@@ -983,7 +1011,10 @@ HWND ui_checkbox(HWND parent, int id, const wchar_t *text) {
 
 HWND ui_edit(HWND parent, int id, int multiline, const wchar_t *cue) {
     HWND h = create(UIC_EDIT, parent, id, L"");
-    UiControl *c = (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    UiControl *c;
+    if (!h) return NULL;
+    c = (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (!c) return h;
     c->multiline = multiline;
     if (cue) lstrcpynW(c->cue, cue, 120);
     if (multiline) {
@@ -1005,10 +1036,14 @@ HWND ui_combo(HWND parent, int id, const wchar_t *const *items, int count) {
     HWND h;
     UiControl *c;
     int i;
+    if (count <= 0) return NULL;
     h = create(UIC_COMBO, parent, id, L"");
+    if (!h) return NULL;
     c = (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
-    c->items = (wchar_t **)calloc(count, sizeof(wchar_t *));
-    for (i = 0; i < count; i++) c->items[i] = _wcsdup(items[i]);
+    if (!c) return h;
+    c->items = (wchar_t **)calloc((size_t)count, sizeof(wchar_t *));
+    if (!c->items) return h;             /* 没有选项也不至于崩，只是列表为空 */
+    for (i = 0; i < count; i++) c->items[i] = _wcsdup(items[i] ? items[i] : L"");
     c->itemCount = count;
     c->sel = 0;
     return h;
@@ -1077,15 +1112,17 @@ static wchar_t *soft_unwrap(const wchar_t *src) {
     out = (wchar_t *)malloc((n + 1) * sizeof(wchar_t));
     if (!out) return NULL;
     for (i = 0; i < n; i++) {
-        if (src[i] == L'\r') continue;                  /* 统一成 \n */
         if (src[i] == L'\n') {
-            if (col == EDIT_SOFT_WRAP) { col = 0; continue; }  /* 这就是 wrap 插的 */
+            if (col == EDIT_SOFT_WRAP) { col = 0; continue; }  /* 这就是 wrap 插的，丢掉 */
             out[o++] = L'\n';
             col = 0;
             continue;
         }
+        /* 注意：\r 必须原样保留。EDIT 把 CRLF 当成一个换行显示，
+           但它记录的仍是 \r\n；这里若丢弃 \r，用户复制出来的 CRLF 文件
+           会整体变成 LF，属于内容被悄悄改动。 */
         out[o++] = src[i];
-        col++;
+        if (src[i] != L'\r') col++;      /* CR 不占列宽，与 soft_wrap 保持一致 */
     }
     out[o] = 0;
     return out;

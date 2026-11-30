@@ -74,7 +74,8 @@
       if (req.enableCustomAST) {
         out('>>> [Phase 1] 执行自定义 AST 混淆（敏感词/中文 -> 字典）');
         try {
-          var rules = AST && AST.applyCustomRules ? AST.applyCustomRules : null;
+          var rules = (typeof AST !== 'undefined' && AST && AST.applyCustomRules)
+            ? AST.applyCustomRules : null;
           if (!rules) throw new Error('AST 模块未加载');
           code = rules(code, { sensitiveWords: req.astKeywords || [] });
         } catch (astErr) {
@@ -97,9 +98,9 @@
         renameGlobals: !!req.renameGlobals,
         renameProperties: !!req.renameProperties,
         deadCodeInjection: !!req.deadCodeInjection,
-        deadCodeInjectionThreshold: Number(req.deadCodeInjectionThreshold) || 0.4,
+        deadCodeInjectionThreshold: num(req.deadCodeInjectionThreshold, 0.4),
         controlFlowFlattening: !!req.controlFlowFlattening,
-        controlFlowFlatteningThreshold: Number(req.controlFlowFlatteningThreshold) || 0.75,
+        controlFlowFlatteningThreshold: num(req.controlFlowFlatteningThreshold, 0.75),
         identifierNamesGenerator: cleanNames(req.identifierNamesGenerator),
         domainLock: req.domainLock || [],
         domainLockRedirectUrl: req.domainLockRedirectUrl || 'about:blank',
@@ -145,6 +146,14 @@
       return JSON.stringify({ ok: false, error: String((err && err.stack) || err) });
     }
   };
+
+  /* Number(x) || 默认值 会把用户明确填的 0 悄悄换成默认值，
+     而且 NaN/负数/超过 1 的值会直接抛给引擎。这里统一夹到 (0,1]。 */
+  function num(v, def) {
+    var n = Number(v);
+    if (v === null || v === undefined || v === '' || !isFinite(n) || n <= 0) return def;
+    return n > 1 ? 1 : n;
+  }
 
   function cleanNames(v) {
     var allowed = ['hexadecimal', 'mangled', 'mangled-shuffled', 'dictionary'];

@@ -147,6 +147,14 @@ const commonFlags = [
 ];
 
 function compile(target, outfile) {
+  try {
+    execFileSync(zig, ['version'], { stdio: 'pipe' });
+  } catch {
+    console.error(`[错误] 找不到 zig 编译器（当前: ${zig}）`);
+    console.error('       请安装 zig 后重试，或用 ZIG=/path/to/zig 指定路径。');
+    console.error('       pip install ziglang   或   从 ziglang.org 下载');
+    process.exit(1);
+  }
   execFileSync(
     zig,
     ['cc', '-target', target, ...commonFlags, '-o', outfile, ...sources, '-static',

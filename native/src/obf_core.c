@@ -37,68 +37,8 @@ static wchar_t *dupe_wcs(const wchar_t *s) {
 #include "obf_core.h"
 
 
-#ifndef STANDALONE_CLI
-static wchar_t *file_to_wide(const wchar_t *path) {
-    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    DWORD size, read = 0;
-    char *buf;
-    int wlen;
-    wchar_t *wbuf;
-    unsigned char *p;
-    DWORD off = 0;
+/* 文件读写与编码转换由界面层（main_win32.c）负责，引擎只处理内存字符串。 */
 
-    if (h == INVALID_HANDLE_VALUE) return NULL;
-    size = GetFileSize(h, NULL);
-    if (size == INVALID_FILE_SIZE) { CloseHandle(h); return NULL; }
-    buf = (char *)malloc(size + 1);
-    if (!buf) { CloseHandle(h); return NULL; }
-    ReadFile(h, buf, size, &read, NULL);
-    CloseHandle(h);
-    buf[read] = 0;
-
-    p = (unsigned char *)buf;
-    /* 跳过 UTF-8 BOM */
-    if (read >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) off = 3;
-
-    wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, buf + off, (int)(read - off), NULL, 0);
-    if (wlen <= 0) {
-        /* 不是合法 UTF-8：按系统 ANSI 代码页解码，保证老文件也能打开 */
-        wlen = MultiByteToWideChar(CP_ACP, 0, buf, (int)read, NULL, 0);
-        wbuf = (wchar_t *)malloc((wlen + 1) * sizeof(wchar_t));
-        if (wbuf) {
-            MultiByteToWideChar(CP_ACP, 0, buf, (int)read, wbuf, wlen);
-            wbuf[wlen] = 0;
-        }
-    } else {
-        wbuf = (wchar_t *)malloc((wlen + 1) * sizeof(wchar_t));
-        if (wbuf) {
-            MultiByteToWideChar(CP_UTF8, 0, buf + off, (int)(read - off), wbuf, wlen);
-            wbuf[wlen] = 0;
-        }
-    }
-    free(buf);
-    return wbuf;
-}
-
-static int wide_to_file(const wchar_t *path, const wchar_t *text) {
-    int len = (int)wcslen(text);
-    int n = WideCharToMultiByte(CP_UTF8, 0, text, len, NULL, 0, NULL, NULL);
-    char *buf = (char *)malloc((size_t)n + 3);
-    HANDLE h;
-    DWORD written = 0;
-    if (!buf) return 0;
-    buf[0] = (char)0xEF; buf[1] = (char)0xBB; buf[2] = (char)0xBF;
-    WideCharToMultiByte(CP_UTF8, 0, text, len, buf + 3, n, NULL, NULL);
-    h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) { free(buf); return 0; }
-    WriteFile(h, buf, (DWORD)(n + 3), &written, NULL);
-    CloseHandle(h);
-    free(buf);
-    return 1;
-}
-
-
-#endif /* !STANDALONE_CLI */
 static ObfLogFn g_on_log = NULL;
 static ObfDoneFn g_on_done = NULL;
 
@@ -124,68 +64,45 @@ static void log_utf8(const char *utf8) {
 #endif
 }
 
-static char *json_quote(const wchar_t *s, int len) {
-#ifdef STANDALONE_CLI
-    (void)s; (void)len;
-    return strdup("\"\"");
-#else
-    int n = WideCharToMultiByte(CP_UTF8, 0, s, len, NULL, 0, NULL, NULL);
-    char *tmp = (char *)malloc((size_t)n + 1);
-    char *out;
-    size_t o = 0;
-    int i;
-    if (!tmp) return NULL;
-    WideCharToMultiByte(CP_UTF8, 0, s, len, tmp, n, NULL, NULL);
-    tmp[n] = 0;
 
-    out = (char *)malloc((size_t)n * 6 + 8);
-    if (!out) { free(tmp); return NULL; }
-    out[o++] = '"';
-    for (i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)tmp[i];
-        switch (c) {
-            case '"': out[o++] = '\\'; out[o++] = '"'; break;
-            case '\\': out[o++] = '\\'; out[o++] = '\\'; break;
-            case '\n': out[o++] = '\\'; out[o++] = 'n'; break;
-            case '\r': out[o++] = '\\'; out[o++] = 'r'; break;
-            case '\t': out[o++] = '\\'; out[o++] = 't'; break;
-            default:
-                if (c < 0x20) o += (size_t)sprintf(out + o, "\\u%04x", c);
-                else out[o++] = (char)c;
-        }
-    }
-    out[o++] = '"';
-    out[o] = 0;
-    free(tmp);
-    return out;
-#endif /* STANDALONE_CLI */
-}
-
-typedef struct { char *buf; size_t len, cap; } StrBuf;
-
-static void sb_init(StrBuf *sb, size_t cap) {
-    sb->buf = (char *)malloc(cap);
-    sb->buf[0] = 0;
-    sb->len = 0;
-    sb->cap = cap;
-}
-
-static void sb_add(StrBuf *sb, const char *s) {
-    size_t n = strlen(s);
-    if (sb->len + n + 1 > sb->cap) {
-        sb->cap = (sb->len + n + 1) * 2 + 256;
-        sb->buf = (char *)realloc(sb->buf, sb->cap);
-    }
-    memcpy(sb->buf + sb->len, s, n + 1);
-    sb->len += n;
-}
-
+/* 在**顶层**查找 "key": 的值位置。
+   不能用 strstr：code 字段的值是混淆后的代码，里面完全可能出现 "ok":
+   这样的字面量（例如对象字面量、字符串常量），strstr 会命中错误的位置，
+   导致把代码内容当成 ok 标志解析。这里按 JSON 语法逐层跳过字符串与嵌套结构，
+   只在深度 0 的键上做比较。 */
 static const char *json_key(const char *json, const char *key) {
-    char pat[64];
-    const char *p;
-    sprintf(pat, "\"%s\":", key);
-    p = strstr(json, pat);
-    return p ? p + strlen(pat) : NULL;
+    const char *p = json;
+    size_t klen;
+    if (!json || !key) return NULL;
+    klen = strlen(key);
+    while (*p) {
+        if (*p == '"') {                     /* 一个字符串：可能是键，也可能是值 */
+            const char *start = ++p;
+            size_t len;
+            while (*p && *p != '"') {        /* 跳过转义字符 */
+                if (*p == '\\' && p[1]) p++;
+                p++;
+            }
+            len = (size_t)(p - start);
+            if (*p == '"') p++;
+            if (*p == ':') {                 /* 后面跟冒号 => 这是顶层键 */
+                if (len == klen && strncmp(start, key, klen) == 0)
+                    return p + 1;
+                p++;
+            }
+            continue;
+        }
+        if (*p == '{' || *p == '[' || *p == ',' || *p == ':' ||
+            *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            p++;
+            continue;
+        }
+        if (*p == '}' || *p == ']') { p++; continue; }
+        /* 字面量：null / true / false / 数字 */
+        while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' &&
+               *p != '\t' && *p != '\r' && *p != '\n') p++;
+    }
+    return NULL;
 }
 
 /* 把 JSON 字符串字面量（含转义）解码成 UTF-8 字节串。
@@ -203,10 +120,8 @@ static char *json_string_dup(const char *p) {
 
     while (*p && *p != '"') {
         unsigned int cp;
-        const char *start;
 
         if (*p != '\\') {
-            start = p;
             if (len + 2 > cap) {
                 char *nb = (char *)realloc(out, cap * 2);
                 if (!nb) { free(out); return NULL; }
@@ -253,10 +168,17 @@ static char *json_string_dup(const char *p) {
                         else { ok = 0; break; }
                         lo = (lo << 4) | v;
                     }
-                    if (ok) {
+                    /* lo 必须真的是低代理（0xDC00-0xDFFF）。
+                       若不校验，遇到 \uD800\u0041 这种畸形组合会算出 0x2441
+                       这种「看起来合法」的码点，进而写出错误的 UTF-8 字节。 */
+                    if (ok && lo >= 0xDC00 && lo <= 0xDFFF) {
                         p += 6;
                         cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    } else {
+                        cp = 0xFFFD;      /* 孤立高代理：替换字符，不丢整段文本 */
                     }
+                } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+                    cp = 0xFFFD;          /* 孤立低代理同样替换 */
                 }
                 break;
             }

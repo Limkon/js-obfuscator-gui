@@ -11,8 +11,6 @@
 
 #include "obf_core.h"
 
-#include "obf_core.h"
-
 static char *read_all(const char *path) {
     FILE *f = fopen(path, "rb");
     long n;
@@ -22,6 +20,7 @@ static char *read_all(const char *path) {
     n = ftell(f);
     fseek(f, 0, SEEK_SET);
     buf = (char *)malloc((size_t)n + 1);
+    if (!buf) { fclose(f); return NULL; }
     if (fread(buf, 1, (size_t)n, f) != (size_t)n) {
         fclose(f);
         free(buf);
@@ -94,6 +93,8 @@ int main(int argc, char **argv) {
     job->file_path = NULL;
 
     t0 = clock();
+    /* obf_run_sync 会把 g_on_done 临时替换成内部捕获函数，因此这里必须自己打印。
+       顺序很重要：先打印（on_done 内部只读），再释放结果。 */
     res = obf_run_sync(job);
     fprintf(stderr, "--- done in %.0f ms ---\n", (double)(clock() - t0) * 1000.0 / CLOCKS_PER_SEC);
     on_done(res);

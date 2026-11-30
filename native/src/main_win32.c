@@ -230,6 +230,7 @@ static void log_line_ex(const wchar_t *text, int stamp) {
     if (stamp) {
         SYSTEMTIME st;
         wchar_t *buf = (wchar_t *)malloc(((text ? wcslen(text) : 0) + 32) * sizeof(wchar_t));
+        if (!buf) return;                     /* 内存不足：丢一条日志，不崩 */
         GetLocalTime(&st);
         wsprintfW(buf, L"[%02d:%02d:%02d] %s", st.wHour, st.wMinute, st.wSecond,
                   text ? text : L"");
@@ -473,11 +474,18 @@ static void draw_window(HDC dc, int W, int H) {
 
 static void layout(int W, int H) {
     int pad = S(26);
-    int cardW = W - pad * 2;
+    int cardW;
     int cardH, cfgH, logH, aboutH;
     int contentH;
     int colGap = S(24);
     int i;
+
+    /* 窗口被拖到极小时（甚至最小化时 W/H 为 0），下面的宽高会算成负数，
+       MoveWindow 收到负宽度、四栏宽度为负，绘制逻辑里还会出现除零。
+       这里统一钳到设计稿允许的最小值，保证任何尺寸下都是合法矩形。 */
+    if (W < S(640)) W = S(640);
+    if (H < S(480)) H = S(480);
+    cardW = W - pad * 2;
 
     aboutH = S(58);
     logH = S(110);
@@ -549,6 +557,7 @@ static void layout(int W, int H) {
 
     /* ---- 四栏几何 ---- */
     g_colW = (cardW - colGap * 3) / 4;
+    if (g_colW < S(80)) g_colW = S(80);      /* 防止极窄窗口下算出 0/负数 */
     for (i = 0; i < 4; i++) g_colX[i] = g_lay.cfg.left + i * (g_colW + colGap);
     g_innerW = g_colW;
 
@@ -644,22 +653,85 @@ static void layout(int W, int H) {
 /* ------------------------------------------------------------------ */
 /* 请求拼装                                                            */
 /* ------------------------------------------------------------------ */
+/* 单次读取源文件的上限。超过这个体积，32 位进程的地址空间不足以同时
+   容纳源码、AST 与混淆结果，与其崩掉不如明确拒绝。 */
+#define READ_MAX_BYTES ((DWORD)32 * 1024 * 1024)
+
 typedef struct { char *buf; size_t len, cap; } Buf;
 
 static void buf_init(Buf *b) {
     b->cap = 2048;
     b->buf = (char *)malloc(b->cap);
+    if (!b->buf) { b->cap = 0; return; }     /* 让 buf_add 稍后自行扩容 */
     b->buf[0] = 0;
     b->len = 0;
 }
-static void buf_add(Buf *b, const char *s) {
-    size_t n = strlen(s);
-    if (b->len + n + 1 > b->cap) {
-        b->cap = (b->len + n + 1) * 2;
-        b->buf = (char *)realloc(b->buf, b->cap);
+static int buf_add(Buf *b, const char *s) {
+    size_t n = strlen(s), need;
+    char *nb;
+    if (!b || !s) return 0;
+    need = b->len + n + 1;
+    if (need > b->cap) {
+        size_t cap = b->cap ? b->cap : 2048;
+        while (cap < need) cap *= 2;          /* 直接长到够用，避免反复 realloc */
+        nb = (char *)realloc(b->buf, cap);
+        if (!nb) return 0;                    /* 失败时保留原缓冲区，绝不丢指针 */
+        b->buf = nb;
+        b->cap = cap;
     }
     memcpy(b->buf + b->len, s, n + 1);
     b->len += n;
+    return 1;
+}
+
+/* 把字节流解码成宽字符。顺序：BOM（UTF-8/UTF-16LE/BE）-> 合法 UTF-8 -> 系统 ANSI。
+   任何一步失败都返回 NULL，调用方负责提示，绝不返回未初始化的缓冲区。 */
+static wchar_t *load_source_text(const char *raw, DWORD len)
+{
+    const unsigned char *p = (const unsigned char *)raw;
+    DWORD off = 0;
+    int wlen = 0;
+    wchar_t *out;
+
+    if (!raw) return NULL;
+    if (len == 0) { out = (wchar_t *)calloc(1, sizeof(wchar_t)); return out; }
+
+    /* UTF-16 BOM：直接视为宽字符，用户从记事本另存的文件常见 */
+    if (len >= 2 && p[0] == 0xFF && p[1] == 0xFE) {
+        DWORD chars = (len - 2) / 2;
+        out = (wchar_t *)malloc(((size_t)chars + 1) * sizeof(wchar_t));
+        if (!out) return NULL;
+        memcpy(out, raw + 2, (size_t)chars * sizeof(wchar_t));
+        out[chars] = 0;
+        return out;
+    }
+    if (len >= 2 && p[0] == 0xFE && p[1] == 0xFF) {   /* UTF-16BE：逐字交换 */
+        DWORD chars = (len - 2) / 2, i;
+        out = (wchar_t *)malloc(((size_t)chars + 1) * sizeof(wchar_t));
+        if (!out) return NULL;
+        for (i = 0; i < chars; i++)
+            out[i] = (wchar_t)((p[2 + i * 2] << 8) | p[3 + i * 2]);
+        out[chars] = 0;
+        return out;
+    }
+    if (len >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) off = 3;
+
+    wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw + off, (int)(len - off), NULL, 0);
+    if (wlen <= 0) {
+        /* 不是合法 UTF-8：按系统 ANSI 代码页再试一次 */
+        wlen = MultiByteToWideChar(CP_ACP, 0, raw, (int)len, NULL, 0);
+        off = 0;
+        if (wlen <= 0) return NULL;
+        out = (wchar_t *)malloc(((size_t)wlen + 1) * sizeof(wchar_t));
+        if (!out) return NULL;
+        MultiByteToWideChar(CP_ACP, 0, raw, (int)len, out, wlen);
+    } else {
+        out = (wchar_t *)malloc(((size_t)wlen + 1) * sizeof(wchar_t));
+        if (!out) return NULL;
+        MultiByteToWideChar(CP_UTF8, 0, raw + off, (int)(len - off), out, wlen);
+    }
+    out[wlen] = 0;
+    return out;
 }
 
 static char *json_str(const wchar_t *s) {
@@ -676,12 +748,17 @@ static char *json_str(const wchar_t *s) {
         n = len * 4;
     }
     if (n < 0) n = 0;
-    tmp = (char *)malloc((size_t)n + 1);
-    out = (char *)malloc((size_t)n * 6 + 8);
+    /* 最坏情况每个字节都要变成 \u00XX（6 字节）。
+       用 size_t 计算，避免 32 位下 n*6 回绕成小值导致堆溢出。 */
+    {
+        size_t need = (size_t)n * 6 + 8;
+        tmp = (char *)malloc((size_t)n + 1);
+        out = (char *)malloc(need);
+    }
     if (!tmp || !out) {          /* 内存不足时退化为空字符串，绝不继续写 */
         free(tmp);
         free(out);
-        return _strdup("\"\"");
+        { char *e = (char *)malloc(3); if (e) { e[0] = '"'; e[1] = '"'; e[2] = 0; } return e; }
     }
     if (len > 0 && WideCharToMultiByte(CP_UTF8, 0, s, len, tmp, n, NULL, NULL) <= 0)
         tmp[0] = 0;
@@ -763,7 +840,6 @@ static void start_job(void) {
         HANDLE h;
         DWORD size = 0, read = 0;
         char *raw;
-        int wlen;
         if (!g_selectedFile[0]) {
             lstrcpynW(g_status, L"错误：未选择文件", 255);
             g_statusOk = 0;
@@ -779,20 +855,48 @@ static void start_job(void) {
             InvalidateRect(g_hwnd, NULL, FALSE);
             return;
         }
-        size = GetFileSize(h, NULL);
-        raw = (char *)malloc(size + 1);
-        ReadFile(h, raw, size, &read, NULL);
+        {
+            LARGE_INTEGER li;
+            if (!GetFileSizeEx(h, &li) || li.QuadPart < 0) {
+                CloseHandle(h);
+                lstrcpynW(g_status, L"错误：无法获取文件大小", 255);
+                g_statusOk = 0;
+                log_line(L"[错误] 无法获取文件大小");
+                InvalidateRect(g_hwnd, NULL, FALSE);
+                return;
+            }
+            if (li.QuadPart > READ_MAX_BYTES) {
+                CloseHandle(h);
+                lstrcpynW(g_status, L"错误：文件过大（上限 32 MB）", 255);
+                g_statusOk = 0;
+                log_line(L"[错误] 文件过大，超过 32 MB 上限");
+                InvalidateRect(g_hwnd, NULL, FALSE);
+                return;
+            }
+            size = (DWORD)li.QuadPart;
+        }
+        /* size+1 而不是 size：溢出的前提是 size == 0xFFFFFFFF，上面已按 32 MB 拦截 */
+        raw = (char *)malloc((size_t)size + 1);
+        if (!raw) {
+            CloseHandle(h);
+            lstrcpynW(g_status, L"错误：内存不足", 255);
+            g_statusOk = 0;
+            log_line(L"[错误] 内存不足，无法读取文件");
+            InvalidateRect(g_hwnd, NULL, FALSE);
+            return;
+        }
+        if (!ReadFile(h, raw, size, &read, NULL)) read = 0;
         CloseHandle(h);
         raw[read] = 0;
-        wlen = MultiByteToWideChar(CP_UTF8, 0, raw, (int)read, NULL, 0);
-        if (wlen <= 0) wlen = MultiByteToWideChar(CP_ACP, 0, raw, (int)read, NULL, 0);
-        code = (wchar_t *)malloc(((size_t)wlen + 1) * sizeof(wchar_t));
-        if (wlen > 0 && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw, (int)read, NULL, 0) > 0)
-            MultiByteToWideChar(CP_UTF8, 0, raw, (int)read, code, wlen);
-        else
-            MultiByteToWideChar(CP_ACP, 0, raw, (int)read, code, wlen);
-        code[wlen] = 0;
+        code = load_source_text(raw, read);
         free(raw);
+        if (!code) {
+            lstrcpynW(g_status, L"错误：文件内容无法解码", 255);
+            g_statusOk = 0;
+            log_line(L"[错误] 文件编码无法识别，请另存为 UTF-8");
+            InvalidateRect(g_hwnd, NULL, FALSE);
+            return;
+        }
     }
 
     buf_init(&b);
@@ -873,8 +977,9 @@ static void start_job(void) {
     buf_add(&b, "}");
 
     job = (ObfJob *)calloc(1, sizeof(ObfJob));
-    if (!job) {
+    if (!job || !b.buf) {          /* 请求拼装中途扩容失败时 b.buf 可能为空 */
         free(b.buf);
+        free(job);
         g_busy = 0;
         lstrcpynW(g_status, L"错误：内存不足", 255);
         g_statusOk = 0;
@@ -919,6 +1024,10 @@ static void on_engine_done(ObfResult *res) {
 static void finish_job(ObfResult *res) {
     g_busy = 0;
     KillTimer(g_hwnd, 2);
+    if (!g_hwnd) {              /* 窗口已关闭：只负责释放，不碰任何控件 */
+        obf_free_result(res);
+        return;
+    }
     uic_set_text(g_btnRun, L"混淆加密");
     EnableWindow(g_btnRun, TRUE);
     if (res->ok) {
@@ -934,23 +1043,26 @@ static void finish_job(ObfResult *res) {
             int len = (int)wcslen(res->code ? res->code : L"");
             int n = WideCharToMultiByte(CP_UTF8, 0, res->code, len, NULL, 0, NULL, NULL);
             char *utf8;
+            DWORD written = 0;
             if (n < 0) n = 0;
             utf8 = (char *)malloc((size_t)n + 3);
             if (!utf8) {
                 log_line(L"[错误] 内存不足，结果未写入文件");
                 goto skip_write;
             }
-            DWORD written = 0;
-            lstrcpynW(out, g_selectedFile, MAX_PATH * 4);
+            /* 先按 MAX_PATH*4 截断，再多留 16 个字符给 "_obfuscated.js" */
+            lstrcpynW(out, g_selectedFile, MAX_PATH * 4 - 16);
             slash = wcsrchr(out, L'\\');
-            dot = wcsrchr(out, L'.');
-            if (slash && dot && dot > slash) *dot = 0;
+            /* 只认「最后一个路径分隔符之后」的点，避免把目录名里的点当扩展名 */
+            dot = wcsrchr(slash ? slash + 1 : out, L'.');
+            if (dot) *dot = 0;
             lstrcatW(out, L"_obfuscated.js");
             utf8[0] = (char)0xEF; utf8[1] = (char)0xBB; utf8[2] = (char)0xBF;
-            WideCharToMultiByte(CP_UTF8, 0, res->code, len, utf8 + 3, n, NULL, NULL);
+            if (n > 0) WideCharToMultiByte(CP_UTF8, 0, res->code, len, utf8 + 3, n, NULL, NULL);
             h = CreateFileW(out, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
             if (h != INVALID_HANDLE_VALUE) {
-                WriteFile(h, utf8, (DWORD)(n + 3), &written, NULL);
+                if (!WriteFile(h, utf8, (DWORD)(n + 3), &written, NULL) || written != (DWORD)(n + 3))
+                    log_line(L"[错误] 结果文件写入不完整（磁盘可能已满）");
                 CloseHandle(h);
                 {
                     wchar_t msg[MAX_PATH * 4 + 40];
@@ -1089,6 +1201,13 @@ static void update_stats(void) {
     InvalidateRect(g_hwnd, &g_lay.action, FALSE);
 }
 
+/* 输入框每次按键都会触发 EN_CHANGE。大文件下整段复制 + UTF-8 换算要几十毫秒，
+   边打字边算会明显掉帧。这里改成防抖：停手 150 ms 后再统计一次。 */
+#define TIMER_STATS 3
+static void stats_schedule(void) {
+    SetTimer(g_hwnd, TIMER_STATS, 150, NULL);
+}
+
 static void show_tab(int idx) {
     g_tabActive = idx;
     g_mode = idx == 2 ? 0 : idx;
@@ -1116,7 +1235,7 @@ static void create_fonts(void) {
                              CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
 }
 
-static void create_children(HWND h) {
+static int create_children(HWND h) {   /* 返回 0 成功，-1 失败 */
     static const wchar_t *targets[] = {L"Browser (浏览器)", L"Browser (无 Eval)",
                                        L"Node.js (通用)", L"Node.js (纯净-无Window)"};
     static const wchar_t *names[] = {L"hexadecimal", L"mangled", L"mangled-shuffled", L"dictionary"};
@@ -1193,6 +1312,22 @@ static void create_children(HWND h) {
         ui_set_bg(g_edResult, CLR_PANEL);
     }
 
+    /* 控件创建完整性检查：任何关键控件缺失都说明系统资源耗尽，
+       与其带着空指针跑下去（后面必然访问违例），不如立刻明确退出。 */
+    {
+        HWND must[] = {g_edInput, g_edResult, g_btnClear, g_btnCopy, g_btnPick, g_btnRun,
+                       g_log, g_rdPreset[0], g_rdPreset[1], g_rdPreset[2], g_rdPreset[3],
+                       g_cbTarget, g_cbNames};
+        int k, missing = 0;
+        for (k = 0; k < (int)(sizeof(must) / sizeof(must[0])); k++)
+            if (!must[k]) missing++;
+        if (missing) {
+            MessageBoxW(h, L"界面控件创建失败，可能是系统资源不足。\n请关闭部分程序后重试。",
+                        L"启动失败", MB_ICONERROR | MB_OK);
+            return -1;
+        }
+    }
+
     /* “?” 提示文字（与原版 title 一致） */
     ui_set_hint(g_chkCompact,    L"压缩成一行，去除多余空格；关闭后代码更易读");
     ui_set_hint(g_chkSelfDef,    L"开启后代码被格式化会无法运行（自我保护）");
@@ -1227,6 +1362,7 @@ static void create_children(HWND h) {
 
     show_tab(0);
     DragAcceptFiles(h, TRUE);
+    return 0;
 }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1234,7 +1370,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CREATE:
             g_hwnd = h;
             create_fonts();
-            create_children(h);
+            if (create_children(h) != 0) {
+                g_hwnd = NULL;
+                return -1;      /* 让 CreateWindowExW 失败，主流程会报错退出 */
+            }
             obf_set_callbacks(on_engine_log, on_engine_done);
             SetTimer(h, 1, 150, NULL); /* “?” 悬停提示的检测 */
             update_stats();
@@ -1311,6 +1450,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_TIMER:
+            if (wp == TIMER_STATS) {
+                KillTimer(h, TIMER_STATS);
+                if (!g_busy) update_stats();
+                return 0;
+            }
             if (wp == 2) {
                 /* 长时间混淆时让用户看到「还在跑」，而不是以为卡死 */
                 if (g_busy && g_jobStart) {
@@ -1418,7 +1562,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 free(t);
             } else if (id == ID_EDIT_INPUT && code == EN_CHANGE) {
-                update_stats();
+                stats_schedule();          /* 防抖，避免每次按键都全量换算 */
             } else if (id == ID_CHK_AST) {
                 int on = uic_checked(g_chkAst);
                 uic_enable(g_edAstKw, on);
@@ -1468,6 +1612,24 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_DESTROY:
+            /* 正在混淆时立刻退出会让进程带着后台线程一起结束，
+               既可能写坏刚打开的结果文件，也容易在退出瞬间闪退。
+               这里先等一会儿（最多 10 秒），让引擎把这一轮跑完。 */
+            if (g_busy) {
+                int waited = 0;
+                KillTimer(h, 2);
+                while (g_busy && waited < 10000) {
+                    MSG m;
+                    Sleep(50);
+                    waited += 50;
+                    /* 期间继续清空消息队列，否则窗口看起来像死了 */
+                    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+                        TranslateMessage(&m);
+                        DispatchMessageW(&m);
+                    }
+                }
+            }
+            g_hwnd = NULL;          /* 之后的 PostMessage 全部走「丢弃」分支 */
             PostQuitMessage(0);
             return 0;
     }
@@ -1538,7 +1700,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
                              WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                              CW_USEDEFAULT, CW_USEDEFAULT, S(1180), S(1060),
                              NULL, NULL, inst, NULL);
-    if (!g_hwnd) return 1;
+    if (!g_hwnd) { OleUninitialize(); return 1; }
 
     ShowWindow(g_hwnd, show);
     UpdateWindow(g_hwnd);
