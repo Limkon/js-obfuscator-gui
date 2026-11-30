@@ -389,18 +389,24 @@ void obf_run_job(ObfJob *job) {
 #include <pthread.h>
 #endif
 
-static void obf_free_job(ObfJob *job) {
+/* 只释放 job 内部持有的资源，不释放 job 结构本身：
+   job 的生命周期由调用方管理（GUI 用 calloc，CLI/测试可能用栈变量）。 */
+static void obf_free_job_fields(ObfJob *job) {
+    int owned;
     if (!job) return;
+    owned = job->heap_owned;
     free(job->request);
     free(job->file_path);
-    free(job);
+    job->request = NULL;
+    job->file_path = NULL;
+    if (owned) free(job);   /* 只有显式标记为堆分配的作业才释放结构本身 */
 }
 #ifdef STANDALONE_CLI
 static int obf_cli_thread(void *fn, void *param);
 static void *obf_cli_thread_fn(void *param) {
     ObfJob *job = (ObfJob *)param;
     obf_run_job(job);
-    obf_free_job(job);
+    obf_free_job_fields(job);
     return NULL;
 }
 static int obf_cli_thread(void *fn, void *param) {
@@ -412,7 +418,9 @@ static int obf_cli_thread(void *fn, void *param) {
 static DWORD WINAPI obf_thread(LPVOID param) {
     ObfJob *job = (ObfJob *)param;
     obf_run_job(job);
-    obf_free_job(job);
+    obf_free_job_fields(job);
+    /* 注意：不 free(job)。作业结构由 obf_start 的调用方分配（GUI 用 calloc），
+       这里若一并释放，栈上传入的作业就会触发堆破坏 —— 正是闪退的根因。 */
     return 0;
 }
 #endif
@@ -449,10 +457,13 @@ static ObfResult *g_sync_result = NULL;
 static void sync_capture(ObfResult *res) { g_sync_result = res; }
 
 ObfResult *obf_run_sync(ObfJob *job) {
-    ObfDoneFn save = g_on_done;
+    ObfDoneFn save;
+    if (!job) return NULL;
+    save = g_on_done;
     g_sync_result = NULL;
     g_on_done = sync_capture;
     obf_run_job(job);
     g_on_done = save;
+    obf_free_job_fields(job);   /* 同步路径同样遵循「谁申请谁标记」的释放约定 */
     return g_sync_result;
 }

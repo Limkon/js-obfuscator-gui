@@ -43,6 +43,15 @@ typedef struct UiControl {
     wchar_t hint[256];       /* “?” 气泡的提示文字（空则不画） */
 } UiControl;
 
+/* 安全取控件：先确认窗口类名，避免把别的窗口的 USERDATA 当 UiControl 解引用 */
+static UiControl *ctl_of(HWND h) {
+    wchar_t cls[64];
+    if (!h || !IsWindow(h)) return NULL;
+    if (GetClassNameW(h, cls, 64) <= 0) return NULL;
+    if (lstrcmpW(cls, UIC_CLASS) != 0 && lstrcmpW(cls, UIC_POPUP_CLASS) != 0) return NULL;
+    return (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
+}
+
 static HFONT g_fontUi, g_fontBold, g_fontCode;
 static int g_dpi = 96;
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
@@ -69,22 +78,27 @@ void ui_set_scale(int dpi) {
 /* 日志缓冲（纯数据，绘制时按行画）                                    */
 /* ================================================================== */
 static void log_reset(UiControl *c) {
+    if (!c) return;
     c->logLen = 0;
-    if (c->logCap < 4096) {
+    if (c->logCap < 4096 || !c->logBuf) {
+        wchar_t *nb = (wchar_t *)realloc(c->logBuf, (size_t)65536 * sizeof(wchar_t));
+        if (!nb) { c->logBuf = NULL; c->logCap = 0; c->logLen = 0; return; }
+        c->logBuf = nb;
         c->logCap = 65536;
-        c->logBuf = (wchar_t *)realloc(c->logBuf, (size_t)c->logCap * sizeof(wchar_t));
-        c->logToneCap = 4096;
-        c->logTones = (int *)realloc(c->logTones, (size_t)c->logToneCap * sizeof(int));
     }
     c->logBuf[0] = 0;
 }
 
+static UiControl *ctl_of(HWND h);
 static void log_ensure(UiControl *c, int need) {
-    if (c->logCap == 0) log_reset(c);
+    if (!c) return;
+    if (c->logCap == 0 || !c->logBuf) log_reset(c);
     if (c->logLen + need + 2 > c->logCap) {
         int newCap = (c->logLen + need + 2) * 2;
+        wchar_t *nb = (wchar_t *)realloc(c->logBuf, (size_t)newCap * sizeof(wchar_t));
+        if (!nb) return;              /* 分配失败就丢弃这条日志，绝不越界写 */
+        c->logBuf = nb;
         c->logCap = newCap;
-        c->logBuf = (wchar_t *)realloc(c->logBuf, (size_t)c->logCap * sizeof(wchar_t));
     }
     /* 行数过多时丢掉前 1/3，防止越来越慢 */
     if (c->logLen > 120000) {
@@ -98,16 +112,16 @@ static void log_ensure(UiControl *c, int need) {
 }
 
 static void log_append(UiControl *c, const wchar_t *line, int tone) {
-    int n = (int)wcslen(line);
+    int n;
+    (void)tone;
+    if (!c || !line) return;
+    n = (int)wcslen(line);
     log_ensure(c, n + 2);
+    if (!c->logBuf || c->logCap <= 0 || c->logLen + n + 2 > c->logCap) return;
     memcpy(c->logBuf + c->logLen, line, (size_t)n * sizeof(wchar_t));
     c->logLen += n;
     c->logBuf[c->logLen++] = L'\n';
     c->logBuf[c->logLen] = 0;
-    if (c->logTones && c->logToneCap > 0) {
-        /* 用行尾记录 tone，绘制时按顺序取 */
-        c->logTones[c->logToneCap - 1] = tone;
-    }
 }
 
 /* ================================================================== */
@@ -174,14 +188,21 @@ static RECT draw_hint_bubble(HDC dc, UiControl *c, int textX, int textRight, REC
 
 /* 供 tooltip 计算热区（局部坐标） */
 int ui_hint_rect(HWND h, RECT *out) {
-    UiControl *c = (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    UiControl *c = ctl_of(h);
     RECT rc;
     int d, x, y, tw;
     if (!out) return 0;
     if (!c || !c->hint[0]) return 0;
     GetClientRect(h, &rc);
-    tw = ui_text_width(GetDC(h), c->text, c->kind == UIC_RADIO && c->checked ? g_fontBold : g_fontUi);
-    ReleaseDC(h, GetDC(h));
+    {
+        HDC hdc = GetDC(h);
+        if (hdc) {
+            tw = ui_text_width(hdc, c->text, c->kind == UIC_RADIO && c->checked ? g_fontBold : g_fontUi);
+            ReleaseDC(h, hdc);
+        } else {
+            tw = S(60);
+        }
+    }
     d = S(13);
     x = rc.left + S(2) + S(14) + S(8) + tw + S(6);
     y = rc.top + (rc.bottom - rc.top - d) / 2;
@@ -190,14 +211,14 @@ int ui_hint_rect(HWND h, RECT *out) {
 }
 
 int uic_hint_text(HWND h, wchar_t *out, int cap) {
-    UiControl *c = (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    UiControl *c = ctl_of(h);
     if (!c || !c->hint[0] || !out) return 0;
     lstrcpynW(out, c->hint, cap);
     return 1;
 }
 
 void ui_set_hint(HWND h, const wchar_t *hint) {
-    UiControl *c = (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    UiControl *c = ctl_of(h);
     if (!c) return;
     if (hint) lstrcpynW(c->hint, hint, 255);
     else c->hint[0] = 0;
@@ -327,66 +348,59 @@ static void draw_combo(HDC dc, UiControl *c, RECT rc) {
 static void draw_log(HDC dc, UiControl *c, RECT rc) {
     RECT r = rc;
     HBRUSH br = CreateSolidBrush(CLR_LOG_BG);
+    int lineH, maxLines, total, i, y;
+    const wchar_t *p;
+
     FillRect(dc, &r, br);
     DeleteObject(br);
 
-    /* 按行绘制（自下而上定位到最后一行） */
-    {
-        int lineH = c->cellH > 0 ? c->cellH : S(17);
-        int maxLines = (r.bottom - r.top - S(12)) / lineH;
-        int *starts;
-        int *ends;
-        int count = 0, cap = 256;
-        wchar_t *p;
-        int i, y;
+    if (!c || !c->logBuf || c->logLen <= 0) return;
 
-        if (c->logLen <= 0 || maxLines <= 0) return;
-        starts = (int *)malloc(sizeof(int) * cap);
-        ends = (int *)malloc(sizeof(int) * cap);
-        p = c->logBuf;
-        starts[count] = 0;
+    lineH = c->cellH > 0 ? c->cellH : S(17);
+    if (lineH <= 0) lineH = S(17);
+    maxLines = (r.bottom - r.top - S(12)) / lineH;
+    if (maxLines <= 0) return;
+
+    /* 日志块末尾一定以 '\n' 结尾，最后一段是空串 -> 实际行数 = 换行数 */
+    total = 0;
+    for (i = 0; i < c->logLen; i++)
+        if (c->logBuf[i] == L'\n') total++;
+    if (total <= 0) return;
+
+    /* 只绘制最后 maxLines 行：从尾部往回数换行，不分配任何内存 */
+    {
+        int skip = total > maxLines ? total - maxLines : 0;
+        int seen = 0;
+        int begin = 0;
+        /* 定位第 skip+1 行的起始下标 */
         for (i = 0; i < c->logLen; i++) {
             if (c->logBuf[i] == L'\n') {
-                ends[count] = i;
-                count++;
-                if (count >= cap) {
-                    cap *= 2;
-                    starts = (int *)realloc(starts, sizeof(int) * cap);
-                    ends = (int *)realloc(ends, sizeof(int) * cap);
-                }
-                starts[count] = i + 1;
+                seen++;
+                if (seen == skip) { begin = i + 1; break; }
             }
         }
-        if (starts[count] < c->logLen) {
-            ends[count] = c->logLen;
-            count++;
-        }
-        (void)p;
+        if (seen < skip) return;
 
-        if (count > maxLines) {
-            i = count - maxLines;
-        } else {
-            i = 0;
-        }
         y = r.top + S(6);
-        for (; i < count; i++) {
-            int len = ends[i] - starts[i];
+        p = c->logBuf + begin;
+        while (p < c->logBuf + c->logLen && y + lineH <= r.bottom) {
+            const wchar_t *nl = wcschr(p, L'\n');
+            int len = nl ? (int)(nl - p) : (int)(c->logBuf + c->logLen - p);
             if (len > 0) {
                 COLORREF col = CLR_LOG_TEXT;
-                if (c->logBuf[starts[i]] == L'[') {
-                    if (wcsstr(c->logBuf + starts[i], L"[错误]") ||
-                        wcsstr(c->logBuf + starts[i], L"!!!!")) col = CLR_LOG_ERR;
-                    else if (wcsstr(c->logBuf + starts[i], L"[警告]")) col = CLR_LOG_WARN;
-                    else if (wcsstr(c->logBuf + starts[i], L"[信息]") ||
-                             wcsstr(c->logBuf + starts[i], L"[成功]")) col = CLR_LOG_INFO;
+                if (p[0] == L'[') {
+                    if (wcsstr(p, L"[错误]") || wcsstr(p, L"!!!!")) col = CLR_LOG_ERR;
+                    else if (wcsstr(p, L"[警告]")) col = CLR_LOG_WARN;
+                    else if (wcsstr(p, L"[信息]") || wcsstr(p, L"[成功]")) col = CLR_LOG_INFO;
                 }
-                if (wcsncmp(c->logBuf + starts[i], L">>>", 3) == 0) col = CLR_LOG_INFO;
-                ui_text_sel(dc, r.left + S(10), y, c->logBuf + starts[i], len, col, g_fontCode);
+                if (wcsncmp(p, L">>>", 3) == 0) col = CLR_LOG_INFO;
+                /* 用 ui_text_sel 显式给长度：日志块不是 NUL 结尾，绝不能当 C 字符串用 */
+                ui_text_sel(dc, r.left + S(10), y, p, len, col, g_fontCode);
             }
+            if (!nl) break;
+            p = nl + 1;
             y += lineH;
         }
-        free(starts);
-        free(ends);
     }
 }
 
@@ -399,8 +413,15 @@ static void paint_control(HWND h, UiControl *c) {
     GetClientRect(h, &rc);
 
     /* 双缓冲，避免自绘闪烁 */
+    if (rc.right <= 0 || rc.bottom <= 0) { EndPaint(h, &ps); return; }
     mem = CreateCompatibleDC(dc);
     bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+    if (!mem || !bmp) {
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        EndPaint(h, &ps);
+        return;
+    }
     oldBmp = (HBITMAP)SelectObject(mem, bmp);
 
     if (c->cellH == 0) {
@@ -487,7 +508,7 @@ static void combo_close(void) {
     }
     if (ps->ctl) {
         ps->ctl->pressed = 0;
-        if (ps->owner) InvalidateRect(ps->owner, NULL, TRUE);
+        if (ps->owner && IsWindow(ps->owner)) InvalidateRect(ps->owner, NULL, TRUE);
     }
     free(ps);
 }
@@ -548,7 +569,10 @@ static LRESULT CALLBACK PopupProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (ps) popup_paint(h, ps);
             return 0;
         case WM_DESTROY:
-            /* 生命周期由 combo_close() 统一管理，这里只断开引用 */
+            if (ps) {
+                if (ps->owner && IsWindow(ps->owner)) InvalidateRect(ps->owner, NULL, TRUE);
+                if (g_popup == ps) g_popup = NULL;
+            }
             SetWindowLongPtrW(h, GWLP_USERDATA, 0);
             return 0;
     }
@@ -658,10 +682,13 @@ static void combo_commit(PopupState *ps, int idx) {
     if (idx < 0 || idx >= c->itemCount) return;
     c->sel = idx;
     c->pressed = 0;
-    InvalidateRect(ps->owner, NULL, TRUE);
-    UpdateWindow(ps->owner);
-    SendMessageW(GetParent(ps->owner), WM_COMMAND,
-                 MAKEWPARAM(c->id, CBN_SELCHANGE), (LPARAM)ps->owner);
+    if (ps->owner && IsWindow(ps->owner)) {
+        InvalidateRect(ps->owner, NULL, TRUE);
+        UpdateWindow(ps->owner);
+        if (IsWindow(GetParent(ps->owner)))
+            SendMessageW(GetParent(ps->owner), WM_COMMAND,
+                         MAKEWPARAM(c->id, CBN_SELCHANGE), (LPARAM)ps->owner);
+    }
 }
 
 /* ================================================================== */
@@ -682,6 +709,19 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_ERASEBKGND:
             return 1;
+        case WM_NCDESTROY:
+            /* 窗口销毁：释放控件持有的一切，避免泄漏与悬空指针 */
+            if (c) {
+                int i;
+                if (g_popup && g_popup->owner == h) combo_close();
+                for (i = 0; i < c->itemCount; i++) free(c->items[i]);
+                free(c->items);
+                free(c->logBuf);
+                free(c->logTones);
+                free(c);
+                SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+            }
+            return DefWindowProcW(h, msg, wp, lp);
         case WM_MOUSEMOVE: {
             if (c && !c->hover) {
                 c->hover = 1;
@@ -864,6 +904,7 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
+
 static void ensure_class(void) {
     static int done = 0;
     WNDCLASSEXW wc;
@@ -951,7 +992,7 @@ HWND ui_radio(HWND parent, int id, const wchar_t *text) {
 }
 
 void ui_set_disabled(HWND h, int on) {
-    UiControl *c = (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    UiControl *c = ctl_of(h);
     if (!c) return;
     c->disabled = on ? 1 : 0;
     if (c->disabled) c->pressed = 0;
@@ -975,7 +1016,7 @@ void uic_set_text(HWND h, const wchar_t *text) {
 
 wchar_t *uic_get_text(HWND h, int *len) {
     wchar_t *s;
-    UiControl *c = (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    UiControl *c = ctl_of(h);
     if (c && c->child) {
         int n = GetWindowTextLengthW(c->child);
         s = (wchar_t *)malloc(((size_t)n + 1) * sizeof(wchar_t));
@@ -983,6 +1024,7 @@ wchar_t *uic_get_text(HWND h, int *len) {
     } else {
         s = _wcsdup(c ? c->text : L"");
     }
+    if (!s) { if (len) *len = 0; return _wcsdup(L""); }
     if (len) *len = (int)wcslen(s);
     return s;
 }

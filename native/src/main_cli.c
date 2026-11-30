@@ -87,6 +87,8 @@ int main(int argc, char **argv) {
     }
 
     job = (ObfJob *)calloc(1, sizeof(ObfJob));
+    if (!job) { free(req); fprintf(stderr, "oom\n"); return 3; }
+    job->heap_owned = 1;   /* 由引擎收尾时一并释放，测试壳不做 double free */
     job->request = req;
     job->file_mode = 0;
     job->file_path = NULL;

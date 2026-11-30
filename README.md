@@ -93,3 +93,58 @@ QuickJS（MIT）、javascript-obfuscator（BSD-2-Clause）、Babel（MIT）等�
 * 「+」按钮把当前输入内容加入对应列表并记入日志（域名锁定 / 强制转换字符串 / 保留字符串 / 保留变量名）。
 * 新增生效选项：`renameProperties`（重命名方法&属性）、`forceTransformStrings`（强制转换字符串）、`domainLockRedirectUrl`（重定向地址）。
 * 预设实测强度（同一段 115 B 源码）：默认 1627 B → 低混淆 1068 B → 中等 5457 B → 高强度 27320 B。
+
+## 闪退修复（v3.1）
+
+定位并修复了「混淆过程中闪退」的根因，并用 ASAN 复现验证。
+
+### 根因：作业结构被错误释放（堆破坏）
+
+`obf_core.c` 在线程收尾时对 `ObfJob*` 调用 `free(job)`，但调用方传进来的作业
+未必是堆分配（CLI/测试传栈变量）。释放后堆元数据被破坏，紧接着的任意一次
+`malloc/free` 就会触发 `munmap_chunk(): invalid pointer` 并**直接 abort**。
+表现为：第一次混淆正常，第二次或点几次之后进程静默消失。
+
+ASAN 原始报告：
+
+```
+ERROR: AddressSanitizer: attempting free on address which was not malloc()-ed
+  #1 obf_free_job native/src/obf_core.c
+Address ... is located in stack of thread T0 at offset 32 in frame 'main'
+```
+
+修复方式：`ObfJob` 增加 `heap_owned` 标记，只有显式标记为堆分配的作业才由引擎
+释放结构本身；栈上作业只清理内部字段。压力测试从「第 2 次必崩」变为
+**60 次连续混淆零错误、零泄漏**。
+
+### 同时加固的其它隐患
+
+| 位置 | 问题 | 处理 |
+| --- | --- | --- |
+| 日志绘制 `draw_log` | 每次 PAINT 都 malloc 两个数组且不检查失败；首行未初始化即可能被读取 | 改为**零分配**的尾部回溯绘制，只画最后 N 行 |
+| 日志缓冲 | `realloc` 失败后继续写入越界 | 失败即丢弃该条日志 |
+| 控件访问 | `GWLP_USERDATA` 被无条件当 `UiControl*` 解引用 | 新增 `ctl_of()`，先校验窗口类名 |
+| 每 150ms 提示定时器 | 对 `WindowFromPoint` 返回的任意窗口取 USERDATA（含系统编辑框）→ 野指针 | 走 `ctl_of()` 校验，非法窗口直接忽略 |
+| 控件销毁 | `UiControl`、下拉项、日志缓冲从不释放 | `WM_NCDESTROY` 统一释放 |
+| 下拉列表 | owner 已销毁仍 `InvalidateRect`/`SendMessage` | 全部加 `IsWindow` 保护 |
+| 主窗口绘制 | 最小化（宽高为 0）时 `CreateCompatibleBitmap(0,0)` 失败后继续 `SelectObject` | 尺寸检查 + 失败分支 |
+| `PostMessage` 失败 | 日志/结果内存泄漏 | 失败即就地释放 |
+| 结果写盘 | `WideCharToMultiByte` 返回负值或 malloc 失败仍写入 | 检查并跳过写盘，日志报错 |
+| 引擎回调 | `log` 回调为 NULL 时引擎调用会跳到 0 地址 | 始终注入真实函数 |
+
+### 新增：崩溃自动记录
+
+若仍发生异常，程序会在 **exe 同目录**写一个 `crash.log`，内容形如：
+
+```
+CRASH
+code=0xC0000005
+address=0x00000000
+```
+
+把这个文件内容反馈给我即可精确定位。
+
+### 新增：处理中状态
+
+点击「混淆加密」后按钮变灰显示「处理中…」，状态栏显示「正在混淆，请稍候…」，
+避免重复点击叠加任务。

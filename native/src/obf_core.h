@@ -18,6 +18,7 @@ typedef struct {
     char *request;      /* 桥接层 JSON 请求（obf_core 负责释放） */
     int file_mode;      /* 1 = 文件模式（结果需要写盘） */
     wchar_t *file_path; /* 源文件路径，可为 NULL */
+    int heap_owned;     /* 1 = 结构本身由 obf_start 的调用方 malloc，引擎收尾时一并释放 */
 } ObfJob;
 
 typedef struct {

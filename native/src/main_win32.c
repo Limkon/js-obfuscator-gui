@@ -123,7 +123,7 @@ static HWND g_tipOwner;
 static LRESULT CALLBACK TipProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_ERASEBKGND:
-            return 1;
+            return 1; /* WM_PAINT 用双缓冲整幅重绘，这里跳过系统擦除以避免闪烁 */
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC dc = BeginPaint(h, &ps);
@@ -165,18 +165,19 @@ static void tip_show(HWND owner, const wchar_t *text, POINT screenPt) {
                                 L"ObfTipWnd", L"", WS_POPUP, 0, 0, 10, 10,
                                 owner, NULL, GetModuleHandleW(NULL), NULL);
     }
+    if (!g_tip) return;
     lstrcpynW(g_tipText, text, 255);
-    dc = GetDC(g_tip);
-    SelectObject(dc, g_fontSmall);
     sz.cx = S(260);
-    sz.cy = 0;
-    {
+    sz.cy = S(30);
+    dc = GetDC(g_tip);
+    if (dc) {
         RECT calc = {0, 0, S(260), 0};
+        HGDIOBJ old = SelectObject(dc, g_fontSmall ? g_fontSmall : GetStockObject(DEFAULT_GUI_FONT));
         DrawTextW(dc, g_tipText, -1, &calc, DT_CALCRECT | DT_WORDBREAK);
-        sz.cy = calc.bottom;
-        sz.cx = calc.right;
+        SelectObject(dc, old);
+        if (calc.right > 0 && calc.bottom > 0) { sz.cx = calc.right; sz.cy = calc.bottom; }
+        ReleaseDC(g_tip, dc);
     }
-    ReleaseDC(g_tip, dc);
     w = sz.cx + S(20);
     h = sz.cy + S(14);
     if (w > S(300)) w = S(300);
@@ -235,7 +236,10 @@ static void log_line_ex(const wchar_t *text, int stamp) {
     } else {
         dup = _wcsdup(text ? text : L"");
     }
-    PostMessageW(g_hwnd, WM_APP_LOG, 0, (LPARAM)dup);
+    if (!g_hwnd || !PostMessageW(g_hwnd, WM_APP_LOG, 0, (LPARAM)dup)) {
+        /* 窗口已销毁 / 邮箱满：直接丢弃，绝不泄漏 */
+        free(dup);
+    }
 }
 
 static void log_line(const wchar_t *text) {
@@ -660,10 +664,18 @@ static void buf_add(Buf *b, const char *s) {
 static char *json_str(const wchar_t *s) {
     int len = (int)wcslen(s);
     int n = WideCharToMultiByte(CP_UTF8, 0, s, len, NULL, 0, NULL, NULL);
-    char *tmp = (char *)malloc((size_t)n + 1);
-    char *out = (char *)malloc((size_t)n * 6 + 8);
+    char *tmp;
+    char *out;
     size_t o = 0;
     int i;
+    if (n < 0) n = 0;
+    tmp = (char *)malloc((size_t)n + 1);
+    out = (char *)malloc((size_t)n * 6 + 8);
+    if (!tmp || !out) {          /* 内存不足时退化为空字符串，绝不继续写 */
+        free(tmp);
+        free(out);
+        return _strdup("\"\"");
+    }
     WideCharToMultiByte(CP_UTF8, 0, s, len, tmp, n, NULL, NULL);
     tmp[n] = 0;
     out[o++] = '"';
@@ -853,15 +865,28 @@ static void start_job(void) {
     buf_add(&b, "}");
 
     job = (ObfJob *)calloc(1, sizeof(ObfJob));
+    if (!job) {
+        free(b.buf);
+        g_busy = 0;
+        lstrcpynW(g_status, L"错误：内存不足", 255);
+        g_statusOk = 0;
+        log_line(L"[错误] 内存不足，无法创建作业");
+        InvalidateRect(g_hwnd, NULL, FALSE);
+        return;
+    }
+    job->heap_owned = 1;   /* 由引擎在收尾时释放 */
     job->request = b.buf;
     job->file_mode = (g_mode == 1);
     job->file_path = g_selectedFile[0] ? _wcsdup(g_selectedFile) : NULL;
 
     g_busy = 1;
-    g_status[0] = 0;
+    lstrcpynW(g_status, L"正在混淆，请稍候…", 255);
+    g_statusOk = 1;
     g_sizes[0] = 0;
     InvalidateRect(g_hwnd, NULL, FALSE);
     update_stats();
+    uic_set_text(g_btnRun, L"处理中…");
+    EnableWindow(g_btnRun, FALSE);
     log_line(L">>> 开始混淆流程...");
     obf_start(job);
 }
@@ -874,11 +899,17 @@ static void on_engine_log(const wchar_t *msg) {
 }
 
 static void on_engine_done(ObfResult *res) {
-    PostMessageW(g_hwnd, WM_APP_DONE, 0, (LPARAM)res);
+    if (!res) return;
+    if (!g_hwnd || !PostMessageW(g_hwnd, WM_APP_DONE, 0, (LPARAM)res)) {
+        /* 界面已经关了：结果没人接手，就地释放 */
+        obf_free_result(res);
+    }
 }
 
 static void finish_job(ObfResult *res) {
     g_busy = 0;
+    uic_set_text(g_btnRun, L"混淆加密");
+    EnableWindow(g_btnRun, TRUE);
     if (res->ok) {
         g_statusOk = 1;
         lstrcpynW(g_status, L"混淆成功！", 255);
@@ -891,7 +922,13 @@ static void finish_job(ObfResult *res) {
             HANDLE h;
             int len = (int)wcslen(res->code ? res->code : L"");
             int n = WideCharToMultiByte(CP_UTF8, 0, res->code, len, NULL, 0, NULL, NULL);
-            char *utf8 = (char *)malloc((size_t)n + 3);
+            char *utf8;
+            if (n < 0) n = 0;
+            utf8 = (char *)malloc((size_t)n + 3);
+            if (!utf8) {
+                log_line(L"[错误] 内存不足，结果未写入文件");
+                goto skip_write;
+            }
             DWORD written = 0;
             lstrcpynW(out, g_selectedFile, MAX_PATH * 4);
             slash = wcsrchr(out, L'\\');
@@ -913,6 +950,7 @@ static void finish_job(ObfResult *res) {
                 log_line(L"[错误] 结果文件写入失败（目录可能不可写）");
             }
             free(utf8);
+        skip_write: ;
         }
         g_tabActive = 2;
     } else {
@@ -921,11 +959,11 @@ static void finish_job(ObfResult *res) {
         log_line(res->error ? res->error : L"[错误] 混淆失败");
     }
     obf_free_result(res);
-    layout(0, 0); /* 触发重绘 + 控件显隐 */
     {
         RECT rc;
         GetClientRect(g_hwnd, &rc);
-        layout(rc.right, rc.bottom);
+        if (rc.right > 0 && rc.bottom > 0) layout(rc.right, rc.bottom);
+        else InvalidateRect(g_hwnd, NULL, FALSE);
     }
 }
 
@@ -1194,7 +1232,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_SIZE:
-            if (g_edInput) layout(LOWORD(lp), HIWORD(lp));
+            /* 最小化时宽高为 0：不能拿去做布局，否则 MoveWindow 会收到负尺寸 */
+            if (g_edInput && LOWORD(lp) > 0 && HIWORD(lp) > 0)
+                layout(LOWORD(lp), HIWORD(lp));
             return 0;
 
         case WM_GETMINMAXINFO: {
@@ -1205,7 +1245,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         case WM_ERASEBKGND:
-            return 1;
+            return 1; /* WM_PAINT 用双缓冲整幅重绘，这里跳过系统擦除以避免闪烁 */
 
         case WM_PAINT: {
             PAINTSTRUCT ps;
@@ -1214,8 +1254,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             HDC mem;
             HBITMAP bmp, old;
             GetClientRect(h, &rc);
+            if (rc.right <= 0 || rc.bottom <= 0) { EndPaint(h, &ps); return 0; }
             mem = CreateCompatibleDC(dc);
             bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+            if (!mem || !bmp) {
+                if (bmp) DeleteObject(bmp);
+                if (mem) DeleteDC(mem);
+                EndPaint(h, &ps);
+                return 0;
+            }
             old = (HBITMAP)SelectObject(mem, bmp);
             draw_window(mem, rc.right, rc.bottom);
             BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
@@ -1258,18 +1305,20 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 HWND under;
                 RECT hr;
                 GetCursorPos(&sp);
+                /* WindowFromPoint 可能返回系统窗口（编辑框、滚动条等），
+                   ui_hint_rect 内部会先校验窗口类名，不是自绘控件的一律忽略 */
                 under = WindowFromPoint(sp);
                 if (under && ui_hint_rect(under, &hr)) {
                     POINT org = {0, 0};
-                    ClientToScreen(under, &org);
-                    OffsetRect(&hr, org.x, org.y);
-                    if (PtInRect(&hr, sp)) {
-                        if (g_tipOwner != under) {
-                            wchar_t buf[256];
-                            uic_hint_text(under, buf, 256);
-                            tip_show(under, buf, sp);
+                    if (ClientToScreen(under, &org)) {
+                        OffsetRect(&hr, org.x, org.y);
+                        if (PtInRect(&hr, sp)) {
+                            if (g_tipOwner != under) {
+                                wchar_t buf[256];
+                                if (uic_hint_text(under, buf, 256)) tip_show(under, buf, sp);
+                            }
+                            return 0;
                         }
-                        return 0;
                     }
                 }
                 if (g_tipOwner) tip_hide();
@@ -1375,7 +1424,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_APP_LOG: {
             wchar_t *t = (wchar_t *)lp;
-            uic_append_log(g_log, t, 0);
+            if (g_log && IsWindow(g_log)) uic_append_log(g_log, t, 0);
             free(t);
             return 0;
         }
@@ -1405,10 +1454,42 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
+/* ------------------------------------------------------------------ */
+/* 崩溃兜底：把异常代码与模块名写进 crash.log，方便定位闪退             */
+/* ------------------------------------------------------------------ */
+static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
+    HANDLE h;
+    wchar_t path[MAX_PATH * 2];
+    char buf[1024];
+    DWORD written = 0;
+    int n;
+    DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
+    void *addr = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionAddress : NULL;
+
+    GetModuleFileNameW(NULL, path, MAX_PATH * 2);
+    {
+        wchar_t *slash = wcsrchr(path, L'\\');
+        if (slash) *(slash + 1) = 0;
+        lstrcatW(path, L"crash.log");
+    }
+    n = sprintf(buf,
+                "CRASH\r\ncode=0x%08lX\r\naddress=%p\r\n\r\n"
+                "请把本文件内容反馈给开发者。\r\n",
+                code, addr);
+    h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        WriteFile(h, buf, (DWORD)n, &written, NULL);
+        CloseHandle(h);
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
     WNDCLASSEXW wc;
     HDC screen;
     MSG m;
+
+    SetUnhandledExceptionFilter(crash_filter);
 
     screen = GetDC(NULL);
     if (screen) {
