@@ -188,94 +188,164 @@ static const char *json_key(const char *json, const char *key) {
     return p ? p + strlen(pat) : NULL;
 }
 
+/* 把 JSON 字符串字面量（含转义）解码成 UTF-8 字节串。
+   必须支持 \" \\ \/ \b \f \n \r \t \uXXXX（含代理对）。
+   注意：JSON 里不存在 \xNN；若源文本中存在，说明是 'x' 前有反斜杠的普通
+   转义，按 JSON 规范应当只解出 'x'，不能把后续字节当十六进制吃掉。 */
 static char *json_string_dup(const char *p) {
-    size_t cap = 256, len = 0;
+    size_t cap, len = 0;
     char *out;
     if (!p || *p != '"') return NULL;
     p++;
+    cap = 256;
     out = (char *)malloc(cap);
     if (!out) return NULL;
+
     while (*p && *p != '"') {
-        unsigned int cp = 0;
-        char c = *p;
-        if (c == '\\') {
-            p++;
-            switch (*p) {
-                case 'n': c = '\n'; p++; break;
-                case 'r': c = '\r'; p++; break;
-                case 't': c = '\t'; p++; break;
-                case 'b': c = '\b'; p++; break;
-                case 'f': c = '\f'; p++; break;
-                case 'u': {
-                    int i;
-                    for (i = 0; i < 4 && p[1 + i]; i++) {
-                        char h = p[1 + i];
-                        unsigned int v = 0;
+        unsigned int cp;
+        const char *start;
+
+        if (*p != '\\') {
+            start = p;
+            if (len + 2 > cap) {
+                char *nb = (char *)realloc(out, cap * 2);
+                if (!nb) { free(out); return NULL; }
+                out = nb; cap *= 2;
+            }
+            out[len++] = *p++;
+            continue;
+        }
+
+        /* 反斜杠转义 */
+        p++;
+        switch (*p) {
+            case '"':  cp = '"';  p++; break;
+            case '\\': cp = '\\'; p++; break;
+            case '/':  cp = '/';  p++; break;
+            case 'b':  cp = '\b'; p++; break;
+            case 'f':  cp = '\f'; p++; break;
+            case 'n':  cp = '\n'; p++; break;
+            case 'r':  cp = '\r'; p++; break;
+            case 't':  cp = '\t'; p++; break;
+            case 'u': {
+                int i;
+                cp = 0;
+                p++;
+                for (i = 0; i < 4; i++) {
+                    unsigned int v;
+                    char h = p[i];
+                    if (h >= '0' && h <= '9') v = (unsigned)(h - '0');
+                    else if (h >= 'a' && h <= 'f') v = (unsigned)(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') v = (unsigned)(h - 'A' + 10);
+                    else return (free(out), NULL);   /* 非法转义：宁可失败也不输出半截 */
+                    cp = (cp << 4) | v;
+                }
+                p += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF && p[0] == '\\' && p[1] == 'u') {
+                    unsigned int lo = 0;
+                    int i2, ok = 1;
+                    for (i2 = 0; i2 < 4; i2++) {
+                        char h = p[2 + i2];
+                        unsigned int v;
                         if (h >= '0' && h <= '9') v = (unsigned)(h - '0');
                         else if (h >= 'a' && h <= 'f') v = (unsigned)(h - 'a' + 10);
                         else if (h >= 'A' && h <= 'F') v = (unsigned)(h - 'A' + 10);
-                        cp = (cp << 4) | v;
+                        else { ok = 0; break; }
+                        lo = (lo << 4) | v;
                     }
-                    p += 5;
-                    if (cp >= 0xD800 && cp <= 0xDBFF && p[0] == '\\' && p[1] == 'u') {
-                        unsigned int lo = 0;
-                        for (i = 0; i < 4 && p[2 + i]; i++) {
-                            char h = p[2 + i];
-                            unsigned int v = 0;
-                            if (h >= '0' && h <= '9') v = (unsigned)(h - '0');
-                            else if (h >= 'a' && h <= 'f') v = (unsigned)(h - 'a' + 10);
-                            else if (h >= 'A' && h <= 'F') v = (unsigned)(h - 'A' + 10);
-                            lo = (lo << 4) | v;
-                        }
+                    if (ok) {
                         p += 6;
                         cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
                     }
-                    if (len + 5 > cap) { cap = (len + 5) * 2; out = (char *)realloc(out, cap); }
-                    if (cp < 0x80) out[len++] = (char)cp;
-                    else if (cp < 0x800) {
-                        out[len++] = (char)(0xC0 | (cp >> 6));
-                        out[len++] = (char)(0x80 | (cp & 0x3F));
-                    } else if (cp < 0x10000) {
-                        out[len++] = (char)(0xE0 | (cp >> 12));
-                        out[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                        out[len++] = (char)(0x80 | (cp & 0x3F));
-                    } else {
-                        out[len++] = (char)(0xF0 | (cp >> 18));
-                        out[len++] = (char)(0x80 | ((cp >> 12) & 0x3F));
-                        out[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                        out[len++] = (char)(0x80 | (cp & 0x3F));
-                    }
-                    continue;
                 }
-                default: c = *p; p++; break;
+                break;
             }
-        } else {
-            p++;
+            case 0:
+                free(out);
+                return NULL;
+            default:
+                /* 未知转义（例如 \x）：按 JSON 宽松处理，只取该字符本身 */
+                cp = (unsigned char)*p;
+                p++;
+                break;
         }
-        if (len + 2 > cap) { cap *= 2; out = (char *)realloc(out, cap); }
-        out[len++] = c;
+
+        /* 编码成 UTF-8，先确保容量 */
+        if (len + 5 > cap) {
+            char *nb = (char *)realloc(out, cap * 2);
+            if (!nb) { free(out); return NULL; }
+            out = nb; cap *= 2;
+        }
+        if (cp < 0x80) {
+            out[len++] = (char)cp;
+        } else if (cp < 0x800) {
+            out[len++] = (char)(0xC0 | (cp >> 6));
+            out[len++] = (char)(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            out[len++] = (char)(0xE0 | (cp >> 12));
+            out[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[len++] = (char)(0x80 | (cp & 0x3F));
+        } else {
+            out[len++] = (char)(0xF0 | (cp >> 18));
+            out[len++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            out[len++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[len++] = (char)(0x80 | (cp & 0x3F));
+        }
     }
     out[len] = 0;
     return out;
 }
 
+/* UTF-8 -> wchar_t，**容错解码**。
+   系统 API（mbstowcs / MultiByteToWideChar）遇到一个非法字节序列就会整体
+   失败或截断，而混淆结果里含有 babel 生成的 \\xNN 转义解码后形成的孤立高位
+   字节，正是「结果只出来一小段」的原因。这里手写解码：
+   非法序列按单个 U+FFFD 处理并前进 1 字节，保证绝不丢尾巴。 */
 static wchar_t *utf8_to_wide(const char *s) {
-    int n;
+    size_t len, i = 0, o = 0;
     wchar_t *w;
     if (!s) return NULL;
-#ifdef STANDALONE_CLI
-    n = (int)strlen(s) + 1;
-    w = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+    len = strlen(s);
+    w = (wchar_t *)malloc((len + 1) * sizeof(wchar_t));
     if (!w) return NULL;
-    mbstowcs(w, s, (size_t)n);
-    return w;
+
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        unsigned int cp;
+        int extra, k;
+
+        if (c < 0x80) { w[o++] = (wchar_t)c; i++; continue; }
+        else if ((c & 0xE0) == 0xC0) { cp = (unsigned int)(c & 0x1F); extra = 1; }
+        else if ((c & 0xF0) == 0xE0) { cp = (unsigned int)(c & 0x0F); extra = 2; }
+        else if ((c & 0xF8) == 0xF0) { cp = (unsigned int)(c & 0x07); extra = 3; }
+        else { w[o++] = (wchar_t)0xFFFD; i++; continue; }   /* 孤儿续字节 */
+
+        if (i + (size_t)extra >= len) {                        /* 尾部被截断 */
+            w[o++] = (wchar_t)0xFFFD; i++; continue;
+        }
+        for (k = 1; k <= extra; k++) {
+            unsigned char cc = (unsigned char)s[i + (size_t)k];
+            if ((cc & 0xC0) != 0x80) break;
+            cp = (cp << 6) | (unsigned int)(cc & 0x3F);
+        }
+        if (k <= extra) { w[o++] = (wchar_t)0xFFFD; i++; continue; }  /* 非法序列 */
+
+        i += (size_t)extra + 1;
+#ifdef _WIN32
+        /* Windows 的 wchar_t 是 UTF-16：补充平面字符拆成代理对 */
+        if (cp >= 0x10000 && cp <= 0x10FFFF) {
+            cp -= 0x10000;
+            w[o++] = (wchar_t)(0xD800 + (cp >> 10));
+            w[o++] = (wchar_t)(0xDC00 + (cp & 0x3FF));
+            continue;
+        }
+        w[o++] = (wchar_t)(cp <= 0xFFFF ? cp : 0xFFFD);
 #else
-    n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
-    w = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
-    if (!w) return NULL;
-    MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n);
-    return w;
+        w[o++] = (wchar_t)(cp <= 0x10FFFF ? cp : 0xFFFD);
 #endif
+    }
+    w[o] = 0;
+    return w;
 }
 
 static int parse_engine_result(char *json, ObfResult *res) {

@@ -127,6 +127,7 @@ static void log_append(UiControl *c, const wchar_t *line, int tone) {
 /* ================================================================== */
 /* 绘制                                                                */
 /* ================================================================== */
+static wchar_t *edit_child_text(HWND child);
 static RECT draw_hint_bubble(HDC dc, UiControl *c, int textX, int textRight, RECT rc);
 
 static void draw_checkbox(HDC dc, UiControl *c, RECT rc) {
@@ -853,14 +854,25 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         /* ------- 对外消息 ------- */
         case UICM_SETTEXT:
             if (c) {
-                lstrcpynW(c->text, (const wchar_t *)lp, 500);
+                const wchar_t *src = (const wchar_t *)lp;
+                if (c->child) {
+                    /* 多行编辑框：内容必须整体交给真实 EDIT。
+                       绝不能先截断到 c->text（512 字符），否则大段混淆结果会被
+                       砍成几百字节 —— 这正是「输出只有 499 字节」的原因。 */
+                    if (!src) src = L"";
+                    c->text[0] = 0;              /* 单行镜像不再保存长文本 */
+                    SetWindowTextW(c->child, src);
+                    InvalidateRect(h, NULL, FALSE);
+                    return 1;
+                }
+                lstrcpynW(c->text, src ? src : L"", 500);
                 InvalidateRect(h, NULL, FALSE);
-                if (c->child) SetWindowTextW(c->child, c->text);
             }
             return 1;
         case UICM_GETTEXT:
-            if (c) return (LRESULT)_wcsdup(c->text);
-            return 0;
+            if (!c) return 0;
+            if (c->child) return (LRESULT)edit_child_text(c->child);
+            return (LRESULT)_wcsdup(c->text);
         case UICM_SETCHECK:
             if (c) { c->checked = (int)wp ? 1 : 0; InvalidateRect(h, NULL, FALSE); }
             return 1;
@@ -1014,13 +1026,27 @@ void uic_set_text(HWND h, const wchar_t *text) {
     SendMessageW(h, UICM_SETTEXT, 0, (LPARAM)text);
 }
 
+/* 从多行 EDIT 完整读取文本。
+   GetWindowText 对「其他进程的窗口」有 32KB 限制，这里统一用 WM_GETTEXT
+   显式给出缓冲区长度，避免大文件被悄悄截断。 */
+static wchar_t *edit_child_text(HWND child) {
+    LRESULT n;
+    wchar_t *buf;
+    if (!child || !IsWindow(child)) return NULL;
+    n = SendMessageW(child, WM_GETTEXTLENGTH, 0, 0);
+    if (n < 0) n = 0;
+    buf = (wchar_t *)malloc(((size_t)n + 1) * sizeof(wchar_t));
+    if (!buf) return NULL;
+    if (n > 0) SendMessageW(child, WM_GETTEXT, (WPARAM)(n + 1), (LPARAM)buf);
+    buf[n] = 0;
+    return buf;
+}
+
 wchar_t *uic_get_text(HWND h, int *len) {
     wchar_t *s;
     UiControl *c = ctl_of(h);
     if (c && c->child) {
-        int n = GetWindowTextLengthW(c->child);
-        s = (wchar_t *)malloc(((size_t)n + 1) * sizeof(wchar_t));
-        GetWindowTextW(c->child, s, n + 1);
+        s = edit_child_text(c->child);
     } else {
         s = _wcsdup(c ? c->text : L"");
     }

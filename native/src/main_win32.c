@@ -663,11 +663,17 @@ static void buf_add(Buf *b, const char *s) {
 
 static char *json_str(const wchar_t *s) {
     int len = (int)wcslen(s);
+    /* WC_ERR_INVALID_CHARS 会让失败返回 0；这里**不加**该标志，
+       让 Windows 用 U+FFFD 替换非法代理对，避免整段代码被当成空串发给引擎。 */
     int n = WideCharToMultiByte(CP_UTF8, 0, s, len, NULL, 0, NULL, NULL);
     char *tmp;
     char *out;
     size_t o = 0;
     int i;
+    if (n <= 0 && len > 0) {
+        /* 极端情况：按 max 估算重试一次，问号兜底总比发空代码安全 */
+        n = len * 4;
+    }
     if (n < 0) n = 0;
     tmp = (char *)malloc((size_t)n + 1);
     out = (char *)malloc((size_t)n * 6 + 8);
@@ -676,7 +682,8 @@ static char *json_str(const wchar_t *s) {
         free(out);
         return _strdup("\"\"");
     }
-    WideCharToMultiByte(CP_UTF8, 0, s, len, tmp, n, NULL, NULL);
+    if (len > 0 && WideCharToMultiByte(CP_UTF8, 0, s, len, tmp, n, NULL, NULL) <= 0)
+        tmp[0] = 0;
     tmp[n] = 0;
     out[o++] = '"';
     for (i = 0; i < n; i++) {
