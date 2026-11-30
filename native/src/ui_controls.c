@@ -41,7 +41,6 @@ typedef struct UiControl {
     int cellH, cellW;
     COLORREF bg;
     wchar_t hint[256];       /* “?” 气泡的提示文字（空则不画） */
-    wchar_t *fullText;       /* 多行框的真实文本（显示用的可能是软换行版本） */
 } UiControl;
 
 /* 安全取控件：先确认窗口类名，避免把别的窗口的 USERDATA 当 UiControl 解引用 */
@@ -130,6 +129,7 @@ static void log_append(UiControl *c, const wchar_t *line, int tone) {
 /* ================================================================== */
 static wchar_t *edit_child_text(HWND child);
 static wchar_t *soft_wrap(const wchar_t *src);
+static wchar_t *soft_unwrap(const wchar_t *src);
 static RECT draw_hint_bubble(HDC dc, UiControl *c, int textX, int textRight, RECT rc);
 
 static void draw_checkbox(HDC dc, UiControl *c, RECT rc) {
@@ -721,7 +721,6 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 free(c->items);
                 free(c->logBuf);
                 free(c->logTones);
-                free(c->fullText);
                 free(c);
                 SetWindowLongPtrW(h, GWLP_USERDATA, 0);
             }
@@ -866,8 +865,6 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     wchar_t *wrapped;
                     if (!src) src = L"";
                     c->text[0] = 0;              /* 单行镜像不再保存长文本 */
-                    free(c->fullText);
-                    c->fullText = _wcsdup(src);  /* 真实文本，供复制/落盘使用 */
                     wrapped = soft_wrap(src);
                     /* 关掉重绘再灌入：否则 EDIT 会对 36 万字符逐次重排并刷新，
                        界面在这几秒内完全不响应（用户看到的就是「无响应」）。 */
@@ -887,9 +884,8 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case UICM_GETTEXT:
             if (!c) return 0;
             if (c->child) {
-                /* 有软换行时不能把显示文本返回给调用方（会插入多余换行） */
-                if (c->fullText) return (LRESULT)_wcsdup(c->fullText);
-                return (LRESULT)edit_child_text(c->child);
+                /* 从 EDIT 取当前内容（用户可能已编辑过），再把显示用的软换行剥掉 */
+                return (LRESULT)soft_unwrap(edit_child_text(c->child));
             }
             return (LRESULT)_wcsdup(c->text);
         case UICM_SETCHECK:
@@ -1061,8 +1057,35 @@ static wchar_t *soft_wrap(const wchar_t *src) {
     if (!out) return NULL;
     for (i = 0; i < n; i++) {
         out[o++] = src[i];
+        if (src[i] == L'\r') continue;          /* CRLF 里的 CR 不占列宽 */
         if (src[i] == L'\n') { col = 0; continue; }
         if (++col >= EDIT_SOFT_WRAP) { out[o++] = L'\n'; col = 0; }
+    }
+    out[o] = 0;
+    return out;
+}
+
+/* soft_wrap 的逆操作：丢掉 wrap 时插入的那些换行。
+   判据：行尾恰好是第 EDIT_SOFT_WRAP 个字符，且不是用户本来就有换行的地方。
+   做法是重跑一遍 wrap 时用的列计数，凡是「正好满 4000 列时出现的换行」就删除；
+   其余换行（用户自己敲的、源码原有的）全部保留。 */
+static wchar_t *soft_unwrap(const wchar_t *src) {
+    size_t n, i, o = 0, col = 0;
+    wchar_t *out;
+    if (!src) return NULL;
+    n = wcslen(src);
+    out = (wchar_t *)malloc((n + 1) * sizeof(wchar_t));
+    if (!out) return NULL;
+    for (i = 0; i < n; i++) {
+        if (src[i] == L'\r') continue;                  /* 统一成 \n */
+        if (src[i] == L'\n') {
+            if (col == EDIT_SOFT_WRAP) { col = 0; continue; }  /* 这就是 wrap 插的 */
+            out[o++] = L'\n';
+            col = 0;
+            continue;
+        }
+        out[o++] = src[i];
+        col++;
     }
     out[o] = 0;
     return out;
@@ -1088,7 +1111,7 @@ wchar_t *uic_get_text(HWND h, int *len) {
     wchar_t *s;
     UiControl *c = ctl_of(h);
     if (c && c->child) {
-        s = c->fullText ? _wcsdup(c->fullText) : edit_child_text(c->child);
+        s = soft_unwrap(edit_child_text(c->child));
     } else {
         s = _wcsdup(c ? c->text : L"");
     }
