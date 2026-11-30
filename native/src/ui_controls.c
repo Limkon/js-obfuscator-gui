@@ -25,7 +25,7 @@ typedef struct UiControl {
     int id;
     int style;
     int dpi;
-    int hover, pressed, checked, focused;
+    int hover, pressed, checked, focused, disabled;
     int sel;                 /* combo 当前项 */
     wchar_t text[512];       /* 按钮/复选框文字、单行编辑内容 */
     wchar_t cue[128];
@@ -40,6 +40,7 @@ typedef struct UiControl {
     int logToneCap;
     int cellH, cellW;
     COLORREF bg;
+    wchar_t hint[256];       /* “?” 气泡的提示文字（空则不画） */
 } UiControl;
 
 static HFONT g_fontUi, g_fontBold, g_fontCode;
@@ -112,13 +113,16 @@ static void log_append(UiControl *c, const wchar_t *line, int tone) {
 /* ================================================================== */
 /* 绘制                                                                */
 /* ================================================================== */
+static RECT draw_hint_bubble(HDC dc, UiControl *c, int textX, int textRight, RECT rc);
+
 static void draw_checkbox(HDC dc, UiControl *c, RECT rc) {
     int box = S(14);
     int x = rc.left + S(2);
     int y = rc.top + (rc.bottom - rc.top - box) / 2;
     RECT boxRc = {x, y, x + box, y + box};
-    COLORREF brd = c->hover ? CLR_PRIMARY_DARK : RGB(0xcc, 0xd3, 0xd9);
-    COLORREF fill = c->checked ? CLR_PRIMARY : RGB(0xff, 0xff, 0xff);
+    COLORREF brd = c->disabled ? RGB(0xdd, 0xdd, 0xdd)
+                               : (c->hover ? CLR_PRIMARY_DARK : RGB(0xcc, 0xd3, 0xd9));
+    COLORREF fill = c->checked ? (c->disabled ? CLR_PRIMARY : CLR_PRIMARY) : RGB(0xff, 0xff, 0xff);
     int textX;
 
     ui_fill_round(dc, boxRc, S(3), fill, c->checked ? CLR_PRIMARY_DARK : brd);
@@ -133,7 +137,108 @@ static void draw_checkbox(HDC dc, UiControl *c, RECT rc) {
     }
     textX = x + box + S(8);
     ui_text(dc, textX, rc.top + (rc.bottom - rc.top - S(16)) / 2, c->text,
-            c->hover ? CLR_TEXT_ACTIVE : CLR_TEXT, g_fontUi);
+            c->disabled ? CLR_TEXT_DIM : (c->hover ? CLR_TEXT_ACTIVE : CLR_TEXT), g_fontUi);
+    draw_hint_bubble(dc, c, textX, textX + ui_text_width(dc, c->text, g_fontUi), rc);
+}
+
+/* 在文字末尾画一个小圆圈问号，返回它的矩形（局部坐标） */
+static RECT draw_hint_bubble(HDC dc, UiControl *c, int textX, int textRight, RECT rc) {
+    RECT none = {0, 0, 0, 0};
+    int d = S(13);
+    int y = rc.top + (rc.bottom - rc.top - d) / 2;
+    int x;
+    (void)textX;
+    if (!c->hint[0]) return none;
+    x = textRight + S(6);
+    {
+        HBRUSH br = CreateSolidBrush(CLR_PANEL);
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(0xbb, 0xbf, 0xc4));
+        HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+        Ellipse(dc, x, y, x + d, y + d);
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(br);
+        DeleteObject(pen);
+    }
+    {
+        SIZE sz;
+        HGDIOBJ old = SelectObject(dc, g_fontUi);
+        GetTextExtentPoint32W(dc, L"?", 1, &sz);
+        SelectObject(dc, old);
+        ui_text(dc, x + (d - sz.cx) / 2, y + (d - sz.cy) / 2, L"?",
+                RGB(0x9a, 0x9f, 0xa5), g_fontUi);
+    }
+    none.left = x; none.top = y; none.right = x + d; none.bottom = y + d;
+    return none;
+}
+
+/* 供 tooltip 计算热区（局部坐标） */
+int ui_hint_rect(HWND h, RECT *out) {
+    UiControl *c = (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    RECT rc;
+    int d, x, y, tw;
+    if (!out) return 0;
+    if (!c || !c->hint[0]) return 0;
+    GetClientRect(h, &rc);
+    tw = ui_text_width(GetDC(h), c->text, c->kind == UIC_RADIO && c->checked ? g_fontBold : g_fontUi);
+    ReleaseDC(h, GetDC(h));
+    d = S(13);
+    x = rc.left + S(2) + S(14) + S(8) + tw + S(6);
+    y = rc.top + (rc.bottom - rc.top - d) / 2;
+    out->left = x; out->top = y; out->right = x + d; out->bottom = y + d;
+    return 1;
+}
+
+int uic_hint_text(HWND h, wchar_t *out, int cap) {
+    UiControl *c = (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (!c || !c->hint[0] || !out) return 0;
+    lstrcpynW(out, c->hint, cap);
+    return 1;
+}
+
+void ui_set_hint(HWND h, const wchar_t *hint) {
+    UiControl *c = (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (!c) return;
+    if (hint) lstrcpynW(c->hint, hint, 255);
+    else c->hint[0] = 0;
+    InvalidateRect(h, NULL, FALSE);
+}
+
+static void draw_radio(HDC dc, UiControl *c, RECT rc) {
+    int d = S(14);
+    int x = rc.left + S(2);
+    int y = rc.top + (rc.bottom - rc.top - d) / 2;
+    int cx = x + d / 2, cy = y + d / 2;
+    int disabled = c->disabled;
+    COLORREF ring = c->checked ? (disabled ? CLR_PRIMARY : CLR_PRIMARY_DARK)
+                               : (c->hover && !disabled ? CLR_PRIMARY_DARK : RGB(0xcc, 0xd3, 0xd9));
+    HGDIOBJ ob, op;
+    HBRUSH fillBr = CreateSolidBrush(CLR_PANEL);
+    HPEN pen = CreatePen(PS_SOLID, S(1) > 1 ? S(1) : 1, ring);
+    ob = SelectObject(dc, fillBr);
+    op = SelectObject(dc, pen);
+    Ellipse(dc, x, y, x + d, y + d);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(fillBr);
+    DeleteObject(pen);
+    if (c->checked) {
+        int r = S(3);
+        HBRUSH dot = CreateSolidBrush(CLR_PRIMARY_DARK);
+        HPEN np = CreatePen(PS_NULL, 0, RGB(0, 0, 0));
+        ob = SelectObject(dc, dot);
+        op = SelectObject(dc, np);
+        Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(dot);
+        DeleteObject(np);
+    }
+    ui_text(dc, x + d + S(8), rc.top + (rc.bottom - rc.top - S(16)) / 2, c->text,
+            disabled ? CLR_TEXT_DIM : (c->checked ? CLR_TEXT_ACTIVE : CLR_TEXT),
+            c->checked ? g_fontBold : g_fontUi);
+    draw_hint_bubble(dc, c, x + d + S(8),
+                     x + d + S(8) + ui_text_width(dc, c->text, c->checked ? g_fontBold : g_fontUi), rc);
 }
 
 static void draw_button(HDC dc, UiControl *c, RECT rc) {
@@ -165,7 +270,8 @@ static void draw_button(HDC dc, UiControl *c, RECT rc) {
 
 static void draw_edit(HDC dc, UiControl *c, RECT rc) {
     RECT r = rc;
-    ui_fill_round(dc, r, S(4), c->focused ? RGB(0xfa, 0xfa, 0xfa) : CLR_PANEL,
+    COLORREF bg = c->disabled ? DISABLED_BG : (c->focused ? RGB(0xfa, 0xfa, 0xfa) : CLR_PANEL);
+    ui_fill_round(dc, r, S(4), bg,
                   c->focused ? CLR_PRIMARY : CLR_BORDER);
     if (c->child) {
         /* 多行：真实 EDIT 子窗口负责滚动/选择，去掉边框只留我们画的圆角卡片 */
@@ -175,20 +281,27 @@ static void draw_edit(HDC dc, UiControl *c, RECT rc) {
     }
     if (c->text[0] == 0) {
         ui_text(dc, r.left + S(8), r.top + (r.bottom - r.top - S(17)) / 2, c->cue,
-                RGB(0xaa, 0xaa, 0xaa), g_fontUi);
+                c->disabled ? RGB(0xbb, 0xbb, 0xbb) : RGB(0xaa, 0xaa, 0xaa), g_fontUi);
     } else {
         ui_text(dc, r.left + S(8), r.top + (r.bottom - r.top - S(17)) / 2, c->text,
-                CLR_TEXT_DARK, g_fontUi);
+                c->disabled ? CLR_TEXT_DIM : CLR_TEXT_DARK, g_fontUi);
     }
 }
 
 static void draw_combo(HDC dc, UiControl *c, RECT rc) {
     RECT r = rc;
-    ui_fill_round(dc, r, S(4), c->hover ? CLR_HOVER : CLR_PANEL,
-                  c->hover ? CLR_PRIMARY : CLR_BORDER);
+    COLORREF bg = c->disabled ? DISABLED_BG : (c->hover ? CLR_HOVER : CLR_PANEL);
+    COLORREF brd = c->disabled ? CLR_BORDER : (c->hover ? CLR_PRIMARY : CLR_BORDER);
+    ui_fill_round(dc, r, S(4), bg, brd);
     if (c->itemCount > 0 && c->sel >= 0 && c->sel < c->itemCount) {
         ui_text(dc, r.left + S(8), r.top + (r.bottom - r.top - S(17)) / 2,
-                c->items[c->sel], CLR_TEXT_DARK, g_fontUi);
+                c->items[c->sel],
+                c->sel == 0 && c->cue[0] ? RGB(0xaa, 0xaa, 0xaa)
+                                         : (c->disabled ? CLR_TEXT_DIM : CLR_TEXT_DARK),
+                g_fontUi);
+    } else if (c->cue[0]) {
+        ui_text(dc, r.left + S(8), r.top + (r.bottom - r.top - S(17)) / 2,
+                c->cue, RGB(0xaa, 0xaa, 0xaa), g_fontUi);
     }
     {
         int ax = r.right - S(18);
@@ -198,7 +311,8 @@ static void draw_combo(HDC dc, UiControl *c, RECT rc) {
         pts[1].x = ax + S(8); pts[1].y = ay;
         pts[2].x = ax + S(4); pts[2].y = ay + S(5);
         {
-            HBRUSH br = CreateSolidBrush(c->hover ? CLR_TEXT_ACTIVE : RGB(0x99, 0x99, 0x99));
+            HBRUSH br = CreateSolidBrush(c->disabled ? RGB(0xbb, 0xbb, 0xbb)
+                                                     : (c->hover ? CLR_TEXT_ACTIVE : RGB(0x99, 0x99, 0x99)));
             HPEN pen = CreatePen(PS_NULL, 0, RGB(0, 0, 0));
             HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
             Polygon(dc, pts, 3);
@@ -307,6 +421,7 @@ static void paint_control(HWND h, UiControl *c) {
         case UIC_BUTTON:   draw_button(mem, c, rc); break;
         case UIC_EDIT:     draw_edit(mem, c, rc); break;
         case UIC_COMBO:    draw_combo(mem, c, rc); break;
+        case UIC_RADIO:    draw_radio(mem, c, rc); break;
         case UIC_LOG:      draw_log(mem, c, rc); break;
     }
 
@@ -586,7 +701,10 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 SetFocus(h);
                 /* 点的是别的控件 -> 关掉展开中的列表 */
                 if (g_popup && g_popup->owner != h) combo_close();
-                if (c->kind == UIC_BUTTON || c->kind == UIC_CHECKBOX) {
+                if (c->disabled) {
+                    /* 禁用时忽略点击 */
+                } else if (c->kind == UIC_BUTTON || c->kind == UIC_CHECKBOX ||
+                           c->kind == UIC_RADIO) {
                     c->pressed = 1;
                     InvalidateRect(h, NULL, FALSE);
                 } else if (c->kind == UIC_COMBO) {
@@ -617,6 +735,9 @@ static LRESULT CALLBACK UiProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 if (was && PtInRect(&rc, pt)) {
                     if (c->kind == UIC_CHECKBOX) {
                         c->checked = !c->checked;
+                        InvalidateRect(h, NULL, FALSE);
+                    } else if (c->kind == UIC_RADIO) {
+                        c->checked = 1;
                         InvalidateRect(h, NULL, FALSE);
                     }
                     SendMessageW(GetParent(h), WM_COMMAND,
@@ -823,6 +944,22 @@ HWND ui_combo(HWND parent, int id, const wchar_t *const *items, int count) {
     c->sel = 0;
     return h;
 }
+
+HWND ui_radio(HWND parent, int id, const wchar_t *text) {
+    HWND h = create(UIC_RADIO, parent, id, text);
+    return h;
+}
+
+void ui_set_disabled(HWND h, int on) {
+    UiControl *c = (UiControl *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (!c) return;
+    c->disabled = on ? 1 : 0;
+    if (c->disabled) c->pressed = 0;
+    if (c->child) EnableWindow(c->child, on ? FALSE : TRUE);
+    InvalidateRect(h, NULL, FALSE);
+}
+
+
 
 HWND ui_log(HWND parent, int id) {
     HWND h = create(UIC_LOG, parent, id, L"");

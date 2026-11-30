@@ -34,6 +34,8 @@
 #define CLR_LOG_WARN     RGB(0xff, 0xaa, 0x00)
 #define CLR_LOG_ERR      RGB(0xff, 0x55, 0x55)
 #define CLR_DANGER       RGB(0xd9, 0x53, 0x4f)
+#define DISABLED_BG      RGB(0xf7, 0xf8, 0xf9)
+#define CLR_PLACEHOLDER  RGB(0xaa, 0xaa, 0xaa)
 
 /* 圆角矩形 */
 void ui_round_rect(HDC dc, RECT rc, int radius);

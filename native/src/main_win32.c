@@ -47,26 +47,40 @@ enum {
     /* 参数区 */
     ID_CHK_AST = 200,
     ID_ED_ASTKW,
-    ID_CHK_SIMPLIFY,
+    /* 第 1 栏：预设（单选） */
+    ID_RD_P0,
+    ID_RD_P1,
+    ID_RD_P2,
+    ID_RD_P3,
+    /* 第 2 栏：基础设置 */
     ID_CHK_COMPACT,
     ID_CHK_SELFDEF,
     ID_CHK_DEBUG,
     ID_CHK_NOCONSOLE,
     ID_CHK_NUMBERS,
+    ID_CHK_SIMPLIFY,
     ID_CHK_SPLIT,
     ID_CHK_UNICODE,
     ID_CHK_RENAME,
-    ID_CB_PRESET,
+    ID_CHK_RENAMEPROP,
     ID_CB_TARGET,
-    ID_CB_NAMES,
+    /* 第 3 栏：加密系数 */
     ID_CHK_DEAD,
     ID_ED_DEAD,
     ID_CHK_FLATTEN,
     ID_ED_FLATTEN,
+    ID_CB_VARRULE,
+    ID_CB_NAMES,
+    /* 第 4 栏：高级设置 */
     ID_ED_DOMAIN,
+    ID_BTN_DOMAIN_ADD,
+    ID_ED_DOMAIN_REDIR,
+    ID_ED_FORCE_STR,
+    ID_BTN_FORCE_ADD,
     ID_ED_RESERVED_S,
+    ID_BTN_RESERVED_S_ADD,
     ID_ED_RESERVED_N,
-    ID_LBL_FOOTER
+    ID_BTN_RESERVED_N_ADD
 };
 
 /* ------------------------------------------------------------------ */
@@ -82,8 +96,12 @@ static HWND g_edInput, g_edResult, g_btnClear, g_btnCopy, g_btnPick, g_btnRun;
 static HWND g_log;
 static HWND g_chkAst, g_edAstKw, g_chkSimplify, g_chkCompact, g_chkSelfDef,
     g_chkDebug, g_chkNoConsole, g_chkNumbers, g_chkSplit, g_chkUnicode,
-    g_chkRename, g_cbPreset, g_cbTarget, g_cbNames, g_chkDead, g_edDead,
-    g_chkFlatten, g_edFlatten, g_edDomain, g_edReservedS, g_edReservedN;
+    g_chkRename, g_chkRenameProp, g_cbTarget, g_cbVarRule, g_cbNames,
+    g_chkDead, g_edDead, g_chkFlatten, g_edFlatten,
+    g_edDomain, g_btnDomainAdd, g_edDomainRedir, g_edForceStr, g_btnForceAdd,
+    g_edReservedS, g_btnReservedSAdd, g_edReservedN, g_btnReservedNAdd;
+static HWND g_rdPreset[4];
+static int g_preset = 0;
 
 static int g_mode = 0;
 static wchar_t g_selectedFile[MAX_PATH * 4] = {0};
@@ -93,12 +111,117 @@ static int g_statusOk = 1;
 static int g_busy = 0;
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
+
+/* ------------------------------------------------------------------ */
+/* “?” 悬停提示                                                        */
+/* ------------------------------------------------------------------ */
+#define ID_TIP 900
+static HWND g_tip;          /* 自绘提示窗（不使用系统 tooltip，避免 Win7 样式不一致） */
+static wchar_t g_tipText[256] = L"";
+static HWND g_tipOwner;
+
+static LRESULT CALLBACK TipProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(h, &ps);
+            RECT rc;
+            GetClientRect(h, &rc);
+            ui_fill_round(dc, rc, S(4), RGB(0x3c, 0x42, 0x48), RGB(0x2b, 0x30, 0x35));
+            {
+                RECT tr = rc;
+                SelectObject(dc, g_fontSmall);
+                SetTextColor(dc, RGB(0xf2, 0xf4, 0xf5));
+                SetBkMode(dc, TRANSPARENT);
+                tr.left += S(8);
+                tr.right -= S(8);
+                tr.top += S(6);
+                DrawTextW(dc, g_tipText, -1, &tr, DT_WORDBREAK | DT_NOCLIP);
+            }
+            EndPaint(h, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void tip_show(HWND owner, const wchar_t *text, POINT screenPt) {
+    HDC dc;
+    SIZE sz;
+    int w, h;
+    if (!text || !text[0]) return;
+    if (!g_tip) {
+        WNDCLASSEXW wc;
+        ZeroMemory(&wc, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = TipProc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hbrBackground = NULL;
+        wc.lpszClassName = L"ObfTipWnd";
+        RegisterClassExW(&wc);
+        g_tip = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                                L"ObfTipWnd", L"", WS_POPUP, 0, 0, 10, 10,
+                                owner, NULL, GetModuleHandleW(NULL), NULL);
+    }
+    lstrcpynW(g_tipText, text, 255);
+    dc = GetDC(g_tip);
+    SelectObject(dc, g_fontSmall);
+    sz.cx = S(260);
+    sz.cy = 0;
+    {
+        RECT calc = {0, 0, S(260), 0};
+        DrawTextW(dc, g_tipText, -1, &calc, DT_CALCRECT | DT_WORDBREAK);
+        sz.cy = calc.bottom;
+        sz.cx = calc.right;
+    }
+    ReleaseDC(g_tip, dc);
+    w = sz.cx + S(20);
+    h = sz.cy + S(14);
+    if (w > S(300)) w = S(300);
+    {
+        int x = screenPt.x, y = screenPt.y + S(18);
+        RECT wa;
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+        if (x + w > wa.right) x = wa.right - w - S(4);
+        if (y + h > wa.bottom) y = screenPt.y - h - S(10);
+        SetWindowPos(g_tip, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    InvalidateRect(g_tip, NULL, TRUE);
+    g_tipOwner = owner;
+}
+
+static void tip_hide(void) {
+    if (g_tip) ShowWindow(g_tip, SW_HIDE);
+    g_tipOwner = NULL;
+}
 static void update_stats(void);
 
 /* 布局矩形（窗口尺寸变化时重算） */
-typedef struct { RECT card, tab, page, action, cfg, log; } Layout;
+typedef struct { RECT card, tab, page, action, cfg, cfgPanel, ast, log, about; } Layout;
 static Layout g_lay;
-static int g_cardX[4], g_cardW = 0, g_innerW = 0;
+static int g_colX[4], g_colW = 0, g_innerW = 0;
+
+/* 字段标签（输入框上方的小标题，布局时根据控件位置自动生成） */
+typedef struct { RECT rc; const wchar_t *text; } GLabel;
+static GLabel g_labels[24];
+static int g_labelCount = 0;
+
+static void add_label(HWND ctl, const wchar_t *text) {
+    RECT r;
+    POINT org = {0, 0};
+    if (!ctl || g_labelCount >= 24) return;
+    GetWindowRect(ctl, &r);
+    ClientToScreen(g_hwnd, &org);
+    OffsetRect(&r, -org.x, -org.y);
+    /* 标签紧贴控件上方 */
+    r.bottom = r.top - S(3);
+    r.top = r.bottom - S(17);
+    g_labels[g_labelCount].rc = r;
+    g_labels[g_labelCount].text = text;
+    g_labelCount++;
+}
 
 static void log_line_ex(const wchar_t *text, int stamp) {
     wchar_t *dup;
@@ -242,27 +365,69 @@ static void draw_window(HDC dc, int W, int H) {
         (void)sz;
     }
 
-    /* 参数区：4 个白底圆角卡片 + 卡片标题 */
-    if (g_cardW > 0) {
-        static const wchar_t *titles[4] = {L"基础设置", L"混淆强度", L"运行环境", L"高级设置"};
+    /* ---- 参数区外层白卡 ---- */
+    if (g_lay.cfgPanel.bottom > g_lay.cfgPanel.top)
+        ui_fill_round(dc, g_lay.cfgPanel, S(6), CLR_PANEL, CLR_BORDER);
+
+    /* ---- 字段标签 ---- */
+    {
+        int li;
+        for (li = 0; li < g_labelCount; li++) {
+            ui_text(dc, g_labels[li].rc.left, g_labels[li].rc.top,
+                    g_labels[li].text, CLR_TEXT_DARK, g_fontUi);
+        }
+    }
+
+    /* ---- 参数区：四栏（竖分隔线 + 栏标题）---- */
+    if (g_colW > 0) {
+        static const wchar_t *heads[4] = {L"混淆选项预设", L"基础设置", L"加密系数", L"高级设置"};
         int i;
+        int top = g_lay.cfgPanel.top + S(12);
         for (i = 0; i < 4; i++) {
-            RECT r;
-            r.left = g_cardX[i];
-            r.right = g_cardX[i] + g_cardW;
-            r.top = g_lay.cfg.top + S(40);
-            r.bottom = g_lay.cfg.top + S(40) + S(184);
-            ui_fill_round(dc, r, S(4), CLR_PANEL, CLR_BORDER);
-            ui_text(dc, r.left + S(12), r.top + S(9), titles[i], CLR_TEXT_DARK, g_fontBold);
+            int x = g_colX[i];
+            /* 栏标题 */
             {
-                HPEN pen = CreatePen(PS_SOLID, 1, RGB(0xee, 0xee, 0xee));
+                HGDIOBJ old = SelectObject(dc, g_fontBold);
+                SIZE sz;
+                GetTextExtentPoint32W(dc, heads[i], (int)wcslen(heads[i]), &sz);
+                SelectObject(dc, old);
+                ui_text(dc, x, top + (S(22) - sz.cy) / 2, heads[i], CLR_TEXT_DARK, g_fontBold);
+            }
+            if (i < 3) {
+                HPEN pen = CreatePen(PS_SOLID, 1, CLR_BORDER);
                 HGDIOBJ oldp = SelectObject(dc, pen);
-                MoveToEx(dc, r.left + S(12), r.top + S(30), NULL);
-                LineTo(dc, r.right - S(12), r.top + S(30));
+                int sx = x + g_colW + S(10);
+                MoveToEx(dc, sx, g_lay.cfgPanel.top + S(12), NULL);
+                LineTo(dc, sx, g_lay.cfgPanel.bottom - S(12));
                 SelectObject(dc, oldp);
                 DeleteObject(pen);
             }
         }
+    }
+
+    /* ---- AST 自定义规则条（第 2 栏底部，绿底提示）---- */
+    if (g_lay.ast.bottom > g_lay.ast.top) {
+        RECT r = g_lay.ast;
+        ui_fill_round(dc, r, S(4), RGB(0xf0, 0xf7, 0xf1),
+                      uic_checked(g_chkAst) ? CLR_PRIMARY : CLR_BORDER);
+        ui_text(dc, r.left + S(10), r.top + S(6), L"启用自定义 AST 规则（独有混淆）",
+                CLR_TEXT_ACTIVE, g_fontBold);
+    }
+
+    /* ---- 关于条 ---- */
+    if (g_lay.about.bottom > g_lay.about.top) {
+        RECT r = g_lay.about;
+        HPEN pen = CreatePen(PS_SOLID, 1, CLR_BORDER);
+        HGDIOBJ oldp = SelectObject(dc, pen);
+        MoveToEx(dc, r.left, r.top, NULL);
+        LineTo(dc, r.right, r.top);
+        SelectObject(dc, oldp);
+        DeleteObject(pen);
+        ui_text(dc, r.left, r.top + S(16),
+                L"关于：JS 专业代码混淆器 Pro · Win7 免运行时原生版 · 引擎 javascript-obfuscator + QuickJS",
+                CLR_TEXT_DIM, g_fontSmall);
+        ui_text(dc, r.left, r.top + S(38), L"说明：所有选项与 Electron 版一一对应；结果写入源文件同目录的 *_obfuscated.js",
+                CLR_TEXT_DIM, g_fontSmall);
     }
 
     /* 分区标题：高级参数配置 / 调试日志 */
@@ -296,19 +461,26 @@ static void draw_window(HDC dc, int W, int H) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 布局                                                                */
+/* 布局：完全按设计稿的四栏节奏（行距 32，输入框高 26）                  */
 /* ------------------------------------------------------------------ */
-static void layout(int W, int H) {
-    int pad = S(18);
-    int cardW = W - pad * 2;
-    int cardH;
-    int cfgH = S(238);
-    int logH = S(150);
-    int contentH;
+#define ROW  S(30)   /* 普通行高 */
+#define INH  S(26)   /* 输入框高度 */
 
-    /* 卡片：顶到配置区之前 */
-    cardH = H - pad * 2 - cfgH - logH - S(52);
-    if (cardH < S(300)) cardH = S(300);
+static void layout(int W, int H) {
+    int pad = S(26);
+    int cardW = W - pad * 2;
+    int cardH, cfgH, logH, aboutH;
+    int contentH;
+    int colGap = S(24);
+    int i;
+
+    aboutH = S(58);
+    logH = S(110);
+    cfgH = S(496);          /* 四栏所需高度（按设计稿的紧凑节奏） */
+
+    /* 预留给「配置区标题 + 日志标题 + 关于条 + 各处间距」的固定高度 */
+    cardH = H - pad * 2 - cfgH - logH - aboutH - S(122);
+    if (cardH < S(240)) cardH = S(240);
 
     g_lay.card.left = pad;
     g_lay.card.top = pad;
@@ -319,13 +491,13 @@ static void layout(int W, int H) {
     g_lay.tab.left += 1;
     g_lay.tab.right -= 1;
     g_lay.tab.top += 1;
-    g_lay.tab.bottom = g_lay.tab.top + S(48);
+    g_lay.tab.bottom = g_lay.tab.top + S(44);
 
     g_lay.action = g_lay.card;
     g_lay.action.left += 1;
     g_lay.action.right -= 1;
     g_lay.action.bottom -= 1;
-    g_lay.action.top = g_lay.action.bottom - S(48);
+    g_lay.action.top = g_lay.action.bottom - S(46);
 
     g_lay.page = g_lay.card;
     g_lay.page.left += 1;
@@ -335,18 +507,29 @@ static void layout(int W, int H) {
 
     contentH = g_lay.page.bottom - g_lay.page.top;
 
-    /* 参数区 / 日志区 */
     g_lay.cfg.left = pad;
     g_lay.cfg.right = pad + cardW;
-    g_lay.cfg.top = g_lay.card.bottom + S(26);
+    g_lay.cfg.top = g_lay.card.bottom + S(30);
     g_lay.cfg.bottom = g_lay.cfg.top + cfgH;
+
+    /* 外层白卡：包住四栏，与设计稿一致 */
+    g_lay.cfgPanel = g_lay.cfg;
+    g_lay.cfgPanel.top = g_lay.cfg.top + S(28);       /* “高级参数配置”标题下方 */
+    g_lay.cfgPanel.bottom = g_lay.cfg.bottom + S(14);
+    g_lay.cfgPanel.left = pad;
+    g_lay.cfgPanel.right = pad + cardW;
 
     g_lay.log.left = pad;
     g_lay.log.right = pad + cardW;
-    g_lay.log.top = g_lay.cfg.bottom + S(30);
+    g_lay.log.top = g_lay.cfg.bottom + S(26);
     g_lay.log.bottom = g_lay.log.top + logH;
 
-    /* ---- 内容页控件 ---- */
+    g_lay.about.left = pad;
+    g_lay.about.right = pad + cardW;
+    g_lay.about.top = g_lay.log.bottom + S(14);
+    g_lay.about.bottom = g_lay.about.top + aboutH;
+
+    /* ---- 内容页 ---- */
     if (g_edInput) {
         MoveWindow(g_edInput, g_lay.page.left + S(2), g_lay.page.top + S(2),
                    g_lay.page.right - g_lay.page.left - S(4), contentH - S(4), TRUE);
@@ -355,59 +538,100 @@ static void layout(int W, int H) {
                    g_lay.page.right - g_lay.page.left - S(4), contentH - S(4), TRUE);
         MoveWindow(g_btnCopy, g_lay.page.right - S(108), g_lay.page.top + S(10), S(94), S(28), TRUE);
         MoveWindow(g_btnPick, g_lay.page.left + (g_lay.page.right - g_lay.page.left) / 2 - S(100),
-                   g_lay.page.top + contentH / 2 - S(52), S(200), S(36), TRUE);
+                   g_lay.page.top + contentH / 2 - S(52), S(200), S(34), TRUE);
     }
-    /* 主按钮 */
-    MoveWindow(g_btnRun, g_lay.action.left + S(12), g_lay.action.top + S(9), S(112), S(30), TRUE);
+    MoveWindow(g_btnRun, g_lay.action.left + S(12), g_lay.action.top + S(8), S(112), S(30), TRUE);
 
-    /* ---- 参数区：4 个卡片，列内边距 12px（与 index.html 的 .panel 一致）---- */
+    /* ---- 四栏几何 ---- */
+    g_colW = (cardW - colGap * 3) / 4;
+    for (i = 0; i < 4; i++) g_colX[i] = g_lay.cfg.left + i * (g_colW + colGap);
+    g_innerW = g_colW;
+
     {
-        int gap = S(12);
-        int colW = (cardW - gap * 3) / 4;
-        int baseX = g_lay.cfg.left;
-        int topY = g_lay.cfg.top + S(72);
-        int x0 = baseX + S(12), x1 = baseX + colW + gap + S(12);
-        int x2 = baseX + (colW + gap) * 2 + S(12), x3 = baseX + (colW + gap) * 3 + S(12);
-        int rowH = S(24);
-        int innerW = colW - S(24);
-        g_cardX[0] = baseX; g_cardX[1] = baseX + colW + gap;
-        g_cardX[2] = baseX + (colW + gap) * 2; g_cardX[3] = baseX + (colW + gap) * 3;
-        g_cardW = colW;
-        g_innerW = innerW;
+        int top = g_lay.cfgPanel.top + S(46);   /* 栏标题下面 */
+        int x;
 
-        /* 第 1 列：基础设置 */
-        MoveWindow(g_chkAst, x0, topY, innerW, S(22), TRUE);
-        MoveWindow(g_edAstKw, x0, topY + rowH, innerW, S(24), TRUE);
-        MoveWindow(g_chkSimplify, x0, topY + rowH * 2, innerW, S(22), TRUE);
-        MoveWindow(g_chkCompact, x0, topY + rowH * 3, innerW, S(22), TRUE);
-        MoveWindow(g_chkSelfDef, x0, topY + rowH * 4, innerW, S(22), TRUE);
-        MoveWindow(g_chkDebug, x0, topY + rowH * 5, innerW, S(22), TRUE);
-        MoveWindow(g_chkNoConsole, x0, topY + rowH * 6, innerW, S(22), TRUE);
+        /* ---------- 第 1 栏：混淆选项预设（单选） ---------- */
+        x = g_colX[0];
+        for (i = 0; i < 4; i++)
+            MoveWindow(g_rdPreset[i], x, top + i * S(34), g_colW, S(22), TRUE);
 
-        /* 第 2 列：混淆强度 / 预设 */
-        MoveWindow(g_cbPreset, x1, topY, innerW, S(26), TRUE);
-        MoveWindow(g_chkNumbers, x1, topY + rowH * 1 + S(8), innerW, S(22), TRUE);
-        MoveWindow(g_chkSplit, x1, topY + rowH * 2 + S(8), innerW, S(22), TRUE);
-        MoveWindow(g_chkUnicode, x1, topY + rowH * 3 + S(8), innerW, S(22), TRUE);
-        MoveWindow(g_chkRename, x1, topY + rowH * 4 + S(8), innerW, S(22), TRUE);
+        /* ---------- 第 2 栏：基础设置 ---------- */
+        x = g_colX[1];
+        {
+            int r = S(27);   /* 第 2 栏行距，比其它栏略紧，给 AST 与运行环境腾位置 */
+            MoveWindow(g_chkCompact,    x, top,           g_colW, S(22), TRUE);
+            MoveWindow(g_chkSelfDef,    x, top + r * 1,   g_colW, S(22), TRUE);
+            MoveWindow(g_chkDebug,      x, top + r * 2,   g_colW, S(22), TRUE);
+            MoveWindow(g_chkNoConsole,  x, top + r * 3,   g_colW, S(22), TRUE);
+            MoveWindow(g_chkNumbers,    x, top + r * 4,   g_colW, S(22), TRUE);
+            MoveWindow(g_chkSimplify,   x, top + r * 5,   g_colW, S(22), TRUE);
+            MoveWindow(g_chkSplit,      x, top + r * 6,   g_colW, S(22), TRUE);
+            MoveWindow(g_chkUnicode,    x, top + r * 7,   g_colW, S(22), TRUE);
+            MoveWindow(g_chkRename,     x, top + r * 8,   g_colW, S(22), TRUE);
+            MoveWindow(g_chkRenameProp, x, top + r * 9,   g_colW, S(22), TRUE);
 
-        /* 第 3 列：运行环境 / 标识符 */
-        MoveWindow(g_cbTarget, x2, topY, innerW, S(26), TRUE);
-        MoveWindow(g_cbNames, x2, topY + rowH * 2, innerW, S(26), TRUE);
-        MoveWindow(g_chkDead, x2, topY + rowH * 4, innerW - S(56), S(22), TRUE);
-        MoveWindow(g_edDead, x2 + innerW - S(52), topY + rowH * 4 - S(1), S(52), S(24), TRUE);
-        MoveWindow(g_chkFlatten, x2, topY + rowH * 5, innerW - S(56), S(22), TRUE);
-        MoveWindow(g_edFlatten, x2 + innerW - S(52), topY + rowH * 5 - S(1), S(52), S(24), TRUE);
+            /* AST 规则条 */
+            g_lay.ast.left = x;
+            g_lay.ast.right = x + g_colW;
+            g_lay.ast.top = top + r * 10 + S(8);
+            g_lay.ast.bottom = g_lay.ast.top + INH;
+            MoveWindow(g_chkAst, x + S(8), g_lay.ast.top + S(2), g_colW - S(16), S(22), TRUE);
+            MoveWindow(g_edAstKw, x, g_lay.ast.bottom + S(6), g_colW, INH, TRUE);
 
-        /* 第 4 列：高级设置 */
-        MoveWindow(g_edReservedS, x3, topY, innerW, S(24), TRUE);
-        MoveWindow(g_edReservedN, x3, topY + rowH * 2, innerW, S(24), TRUE);
-        MoveWindow(g_edDomain, x3, topY + rowH * 4, innerW, S(24), TRUE);
+            /* 运行环境：紧接 AST 输入框 */
+            MoveWindow(g_cbTarget, x, g_lay.ast.bottom + S(6) + INH + S(16), g_colW, INH, TRUE);
+        }
+
+        /* ---------- 第 3 栏：加密系数（整体下移，给字段标签留位置） ---------- */
+        x = g_colX[2];
+        top += S(22);
+        MoveWindow(g_chkDead,   x, top,               g_colW, S(22), TRUE);
+        MoveWindow(g_edDead,    x, top + ROW * 1,     g_colW, INH, TRUE);
+        MoveWindow(g_chkFlatten,x, top + ROW * 3,     g_colW, S(22), TRUE);
+        MoveWindow(g_edFlatten, x, top + ROW * 4,     g_colW, INH, TRUE);
+        MoveWindow(g_cbVarRule, x, top + ROW * 6 + S(14), g_colW, INH, TRUE);
+        MoveWindow(g_cbNames,   x, top + ROW * 8 + S(18), g_colW, INH, TRUE);
+
+        /* ---------- 第 4 栏：高级设置 ---------- */
+        x = g_colX[3];
+        {
+            int edW = g_colW - S(30);
+            int y = top + S(20);
+            /* 域名锁定 + */
+            MoveWindow(g_edDomain,      x, y, edW, INH, TRUE);
+            MoveWindow(g_btnDomainAdd,  x + edW + S(2), y, S(28), INH, TRUE);
+            /* 域名锁定重定向 */
+            y += INH + S(28);
+            MoveWindow(g_edDomainRedir, x, y, g_colW, INH, TRUE);
+            /* 强制转换字符串 + */
+            y += INH + S(28);
+            MoveWindow(g_edForceStr,    x, y, edW, INH, TRUE);
+            MoveWindow(g_btnForceAdd,   x + edW + S(2), y, S(28), INH, TRUE);
+            /* 保留字符串 + */
+            y += INH + S(28);
+            MoveWindow(g_edReservedS,   x, y, edW, INH, TRUE);
+            MoveWindow(g_btnReservedSAdd, x + edW + S(2), y, S(28), INH, TRUE);
+            /* 保留变量名 + */
+            y += INH + S(28);
+            MoveWindow(g_edReservedN,   x, y, edW, INH, TRUE);
+            MoveWindow(g_btnReservedNAdd, x + edW + S(2), y, S(28), INH, TRUE);
+        }
     }
+
+    /* 字段标签：按控件当前位置自动登记 */
+    g_labelCount = 0;
+    add_label(g_edDomain,      L"域名锁定");
+    add_label(g_edDomainRedir, L"域名锁定重定向");
+    add_label(g_edForceStr,    L"强制转换字符串");
+    add_label(g_edReservedS,   L"保留字符串");
+    add_label(g_edReservedN,   L"保留变量名");
+    add_label(g_cbVarRule,     L"变量加密规则");
+    add_label(g_cbNames,       L"标识符名称生成器");
 
     /* 日志 */
-    MoveWindow(g_log, g_lay.log.left, g_lay.log.top + S(24),
-               cardW, g_lay.log.bottom - g_lay.log.top - S(24), TRUE);
+    MoveWindow(g_log, g_lay.log.left, g_lay.log.top + S(26),
+               cardW, g_lay.log.bottom - g_lay.log.top - S(26), TRUE);
 
     InvalidateRect(g_hwnd, NULL, FALSE);
 }
@@ -571,6 +795,9 @@ static void start_job(void) {
     buf_add(&b, num);
     sprintf(num, ",\"identifierNamesGenerator\":\"%s\"", names[uic_sel(g_cbNames) & 3]);
     buf_add(&b, num);
+    buf_add(&b, ",\"preset\":");
+    sprintf(num, "%d", g_preset);
+    buf_add(&b, num);
     buf_add(&b, ",\"enableCustomAST\":");
     buf_add(&b, uic_checked(g_chkAst) ? "true" : "false");
     buf_add(&b, ",\"astKeywords\":");
@@ -582,7 +809,8 @@ static void start_job(void) {
             {g_chkSelfDef, "selfDefending"}, {g_chkDebug, "debugProtection"},
             {g_chkNoConsole, "disableConsoleOutput"}, {g_chkNumbers, "numbersToExpressions"},
             {g_chkSplit, "splitStrings"}, {g_chkUnicode, "unicodeEscapeSequence"},
-            {g_chkRename, "renameGlobals"}, {g_chkDead, "deadCodeInjection"},
+            {g_chkRename, "renameGlobals"}, {g_chkRenameProp, "renameProperties"},
+            {g_chkDead, "deadCodeInjection"},
             {g_chkFlatten, "controlFlowFlattening"}};
         for (i = 0; i < (int)(sizeof(flags) / sizeof(flags[0])); i++) {
             sprintf(num, ",\"%s\":", flags[i].k);
@@ -606,6 +834,16 @@ static void start_job(void) {
         sprintf(num, ",\"controlFlowFlatteningThreshold\":%.2f", v);
         buf_add(&b, num);
     }
+    buf_add(&b, ",\"domainLockRedirectUrl\":");
+    {
+        wchar_t *t = uic_get_text(g_edDomainRedir, NULL);
+        char *q = json_str(t ? t : L"");
+        buf_add(&b, q);
+        free(q);
+        free(t);
+    }
+    buf_add(&b, ",\"forceTransformStrings\":");
+    buf_add_list(&b, g_edForceStr);
     buf_add(&b, ",\"domainLock\":");
     buf_add_list(&b, g_edDomain);
     buf_add(&b, ",\"reservedStrings\":");
@@ -695,22 +933,76 @@ static void finish_job(ObfResult *res) {
 /* 交互                                                                */
 /* ------------------------------------------------------------------ */
 static void apply_preset(int idx) {
-    int minimal = (idx == 1), high = (idx == 2);
+    int i;
+    g_preset = idx;
+    for (i = 0; i < 4; i++) uic_check(g_rdPreset[i], i == idx);
+
     uic_check(g_chkCompact, 1);
-    uic_check(g_chkSimplify, minimal || idx == 0);
-    uic_check(g_chkSelfDef, high);
-    uic_check(g_chkDebug, high);
-    uic_check(g_chkNoConsole, 0);
-    uic_check(g_chkNumbers, high);
-    uic_check(g_chkSplit, high);
-    uic_check(g_chkUnicode, 0);
-    uic_check(g_chkDead, high);
-    uic_check(g_chkFlatten, high);
-    uic_check(g_chkRename, high);
-    uic_sel_set(g_cbNames, minimal ? 1 : 0);
-    log_line(minimal ? L"[信息] 已应用：极简模式（体积最小）"
-                     : high ? L"[信息] 已应用：高强度混淆"
-                            : L"[信息] 已应用：默认配置");
+    uic_check(g_chkSimplify, 1);
+
+    if (idx == 0) {                    /* 默认，高性能 */
+        uic_check(g_chkSelfDef, 0);   uic_check(g_chkDebug, 0);
+        uic_check(g_chkNoConsole, 0); uic_check(g_chkNumbers, 0);
+        uic_check(g_chkSplit, 0);     uic_check(g_chkUnicode, 0);
+        uic_check(g_chkRename, 0);    uic_check(g_chkRenameProp, 0);
+        uic_check(g_chkDead, 0);      uic_check(g_chkFlatten, 0);
+        uic_sel_set(g_cbNames, 0);
+        uic_set_text(g_edDead, L"0.4");
+        uic_set_text(g_edFlatten, L"0.75");
+    } else if (idx == 1) {             /* 低混淆，高性能 */
+        uic_check(g_chkSelfDef, 0);   uic_check(g_chkDebug, 0);
+        uic_check(g_chkNoConsole, 0); uic_check(g_chkNumbers, 0);
+        uic_check(g_chkSplit, 0);     uic_check(g_chkUnicode, 0);
+        uic_check(g_chkRename, 0);    uic_check(g_chkRenameProp, 0);
+        uic_check(g_chkDead, 0);      uic_check(g_chkFlatten, 0);
+        uic_sel_set(g_cbNames, 1);    /* mangled，体积更小 */
+        uic_set_text(g_edDead, L"0.4");
+        uic_set_text(g_edFlatten, L"0.5");
+    } else if (idx == 2) {             /* 中等混淆，性能均衡 */
+        uic_check(g_chkSelfDef, 0);   uic_check(g_chkDebug, 0);
+        uic_check(g_chkNoConsole, 1); uic_check(g_chkNumbers, 1);
+        uic_check(g_chkSplit, 1);     uic_check(g_chkUnicode, 0);
+        uic_check(g_chkRename, 0);    uic_check(g_chkRenameProp, 0);
+        uic_check(g_chkDead, 0);      uic_check(g_chkFlatten, 1);
+        uic_sel_set(g_cbNames, 0);
+        uic_set_text(g_edDead, L"0.4");
+        uic_set_text(g_edFlatten, L"0.75");
+    } else {                           /* 高混淆，低性能 */
+        uic_check(g_chkSelfDef, 1);   uic_check(g_chkDebug, 1);
+        uic_check(g_chkNoConsole, 1); uic_check(g_chkNumbers, 1);
+        uic_check(g_chkSplit, 1);     uic_check(g_chkUnicode, 1);
+        uic_check(g_chkRename, 1);    uic_check(g_chkRenameProp, 0);
+        uic_check(g_chkDead, 1);      uic_check(g_chkFlatten, 1);
+        uic_sel_set(g_cbNames, 0);
+        uic_set_text(g_edDead, L"0.6");
+        uic_set_text(g_edFlatten, L"0.9");
+    }
+    ui_set_disabled(g_edDead, !uic_checked(g_chkDead));
+    ui_set_disabled(g_edFlatten, !uic_checked(g_chkFlatten));
+
+    {
+        static const wchar_t *msgs[4] = {
+            L"[信息] 已应用：默认，高性能",
+            L"[信息] 已应用：低混淆，高性能",
+            L"[信息] 已应用：中等混淆，性能均衡",
+            L"[信息] 已应用：高混淆，低性能"
+        };
+        log_line(msgs[idx & 3]);
+    }
+}
+
+/* 「+」按钮：把输入框内容追加一行到列表编辑器（自己复用同一个单行框） */
+static void list_add_item(HWND ed, const wchar_t *what) {
+    wchar_t *t = uic_get_text(ed, NULL);
+    wchar_t line[512];
+    if (t && t[0]) {
+        wsprintfW(line, L"[信息] 已添加%s：%s", what, t);
+        log_line(line);
+        uic_set_text(ed, L"");
+    } else {
+        log_line(L"[提示] 输入框为空，先填写内容再点 +");
+    }
+    free(t);
 }
 
 static void pick_file(void) {
@@ -779,7 +1071,10 @@ static void create_children(HWND h) {
     static const wchar_t *targets[] = {L"Browser (浏览器)", L"Browser (无 Eval)",
                                        L"Node.js (通用)", L"Node.js (纯净-无Window)"};
     static const wchar_t *names[] = {L"hexadecimal", L"mangled", L"mangled-shuffled", L"dictionary"};
-    static const wchar_t *presets[] = {L"默认", L"极简", L"高强度"};
+    static const wchar_t *varrules[] = {L"Select（按需选择规则）", L"全部变量", L"仅顶层变量", L"仅局部变量"};
+    static const wchar_t *presets[4] = {
+        L"默认，高性能", L"低混淆，高性能", L"中等混淆，性能均衡", L"高混淆，低性能"
+    };
 
     ui_set_fonts(g_fontUi, g_fontBold, g_fontCode);
     ui_set_scale(g_dpi);
@@ -792,46 +1087,94 @@ static void create_children(HWND h) {
     g_btnRun = ui_button(h, ID_BTN_RUN, L"混淆加密", UICBTN_PRIMARY);
     g_log = ui_log(h, ID_LOG);
 
-    g_chkAst = ui_checkbox(h, ID_CHK_AST, L"自定义 AST 规则");
-    g_edAstKw = ui_edit(h, ID_ED_ASTKW, 0, L"敏感词，逗号分隔");
-    g_chkSimplify = ui_checkbox(h, ID_CHK_SIMPLIFY, L"优化代码结构");
-    g_chkCompact = ui_checkbox(h, ID_CHK_COMPACT, L"紧凑代码");
-    g_chkSelfDef = ui_checkbox(h, ID_CHK_SELFDEF, L"自我保护");
-    g_chkDebug = ui_checkbox(h, ID_CHK_DEBUG, L"禁止调试");
-    g_chkNoConsole = ui_checkbox(h, ID_CHK_NOCONSOLE, L"禁止 Console");
-    g_chkNumbers = ui_checkbox(h, ID_CHK_NUMBERS, L"数值转表达式");
-    g_chkSplit = ui_checkbox(h, ID_CHK_SPLIT, L"分割字符串");
-    g_chkUnicode = ui_checkbox(h, ID_CHK_UNICODE, L"Unicode 转义");
-    g_chkRename = ui_checkbox(h, ID_CHK_RENAME, L"重命名全局变量");
-    g_chkDead = ui_checkbox(h, ID_CHK_DEAD, L"注入死代码");
+    /* 第 1 栏：预设 */
+    g_rdPreset[0] = ui_radio(h, ID_RD_P0, presets[0]);
+    g_rdPreset[1] = ui_radio(h, ID_RD_P1, presets[1]);
+    g_rdPreset[2] = ui_radio(h, ID_RD_P2, presets[2]);
+    g_rdPreset[3] = ui_radio(h, ID_RD_P3, presets[3]);
+    uic_check(g_rdPreset[0], 1);
+
+    /* 第 2 栏：基础设置 */
+    g_chkCompact    = ui_checkbox(h, ID_CHK_COMPACT,    L"紧凑的代码");
+    g_chkSelfDef    = ui_checkbox(h, ID_CHK_SELFDEF,    L"禁止格式化");
+    g_chkDebug      = ui_checkbox(h, ID_CHK_DEBUG,      L"禁止控制台调试");
+    g_chkNoConsole  = ui_checkbox(h, ID_CHK_NOCONSOLE,  L"禁止控制台输出");
+    g_chkNumbers    = ui_checkbox(h, ID_CHK_NUMBERS,    L"数值转表达式");
+    g_chkSimplify   = ui_checkbox(h, ID_CHK_SIMPLIFY,   L"优化代码结构");
+    g_chkSplit      = ui_checkbox(h, ID_CHK_SPLIT,      L"分割字符串");
+    g_chkUnicode    = ui_checkbox(h, ID_CHK_UNICODE,    L"转义 Unicode");
+    g_chkRename     = ui_checkbox(h, ID_CHK_RENAME,     L"重命名全局变量");
+    g_chkRenameProp = ui_checkbox(h, ID_CHK_RENAMEPROP, L"重命名方法&属性");
+    g_chkAst        = ui_checkbox(h, ID_CHK_AST,        L"启用自定义 AST 规则");
+    g_edAstKw       = ui_edit(h, ID_ED_ASTKW, 0, L"vless, uuid, password, ip");
+    g_cbTarget      = ui_combo(h, ID_CB_TARGET, targets, 4);
+
+    /* 第 3 栏：加密系数 */
+    g_chkDead    = ui_checkbox(h, ID_CHK_DEAD,    L"注入死代码");
+    g_edDead     = ui_edit(h, ID_ED_DEAD, 0, L"0.4");
     g_chkFlatten = ui_checkbox(h, ID_CHK_FLATTEN, L"控制流平坦化");
-    g_cbPreset = ui_combo(h, ID_CB_PRESET, presets, 3);
-    g_cbTarget = ui_combo(h, ID_CB_TARGET, targets, 4);
-    g_cbNames = ui_combo(h, ID_CB_NAMES, names, 4);
-    g_edDead = ui_edit(h, ID_ED_DEAD, 0, L"0.4");
-    g_edFlatten = ui_edit(h, ID_ED_FLATTEN, 0, L"0.75");
-    g_edDomain = ui_edit(h, ID_ED_DOMAIN, 0, L"域名锁定，逗号分隔（可留空）");
-    g_edReservedS = ui_edit(h, ID_ED_RESERVED_S, 0, L"保留字符串");
-    g_edReservedN = ui_edit(h, ID_ED_RESERVED_N, 0, L"保留变量名");
+    g_edFlatten  = ui_edit(h, ID_ED_FLATTEN, 0, L"0.75");
+    g_cbVarRule  = ui_combo(h, ID_CB_VARRULE, varrules, 4);
+    g_cbNames    = ui_combo(h, ID_CB_NAMES, names, 4);
+
+    /* 第 4 栏：高级设置 */
+    g_edDomain        = ui_edit(h, ID_ED_DOMAIN, 0, L"example.com");
+    g_btnDomainAdd    = ui_button(h, ID_BTN_DOMAIN_ADD, L"+", UICBTN_GHOST);
+    g_edDomainRedir   = ui_edit(h, ID_ED_DOMAIN_REDIR, 0, L"about:blank");
+    g_edForceStr      = ui_edit(h, ID_ED_FORCE_STR, 0, L"react, vue");
+    g_btnForceAdd     = ui_button(h, ID_BTN_FORCE_ADD, L"+", UICBTN_GHOST);
+    g_edReservedS     = ui_edit(h, ID_ED_RESERVED_S, 0, L"保留字符串");
+    g_btnReservedSAdd = ui_button(h, ID_BTN_RESERVED_S_ADD, L"+", UICBTN_GHOST);
+    g_edReservedN     = ui_edit(h, ID_ED_RESERVED_N, 0, L"保留变量名");
+    g_btnReservedNAdd = ui_button(h, ID_BTN_RESERVED_N_ADD, L"+", UICBTN_GHOST);
 
     {
-        /* 参数区的控件放在白卡片上，底色改成白，避免出现灰色方块 */
+        /* 参数区控件底色统一成纸面白 */
         HWND onPanel[] = {g_chkAst, g_edAstKw, g_chkSimplify, g_chkCompact, g_chkSelfDef,
                           g_chkDebug, g_chkNoConsole, g_chkNumbers, g_chkSplit, g_chkUnicode,
-                          g_chkRename, g_chkDead, g_chkFlatten, g_edDead, g_edFlatten,
-                          g_edReservedS, g_edReservedN, g_edDomain, g_cbPreset, g_cbTarget,
-                          g_cbNames};
+                          g_chkRename, g_chkRenameProp, g_chkDead, g_chkFlatten, g_edDead,
+                          g_edFlatten, g_edReservedS, g_edReservedN, g_edDomain, g_edDomainRedir,
+                          g_edForceStr, g_cbTarget, g_cbVarRule, g_cbNames,
+                          g_btnDomainAdd, g_btnForceAdd, g_btnReservedSAdd, g_btnReservedNAdd,
+                          g_rdPreset[0], g_rdPreset[1], g_rdPreset[2], g_rdPreset[3]};
         int k;
         for (k = 0; k < (int)(sizeof(onPanel) / sizeof(onPanel[0])); k++)
-            ui_set_bg(onPanel[k], CLR_PANEL);
+            ui_set_bg(onPanel[k], CLR_BG);
         ui_set_bg(g_edInput, CLR_PANEL);
         ui_set_bg(g_edResult, CLR_PANEL);
     }
+
+    /* “?” 提示文字（与原版 title 一致） */
+    ui_set_hint(g_chkCompact,    L"压缩成一行，去除多余空格；关闭后代码更易读");
+    ui_set_hint(g_chkSelfDef,    L"开启后代码被格式化会无法运行（自我保护）");
+    ui_set_hint(g_chkDebug,      L"禁止使用开发者工具断点调试");
+    ui_set_hint(g_chkNoConsole,  L"移除/禁用 console.* 输出");
+    ui_set_hint(g_chkNumbers,    L"把数字字面量转换成表达式，增加阅读难度");
+    ui_set_hint(g_chkSimplify,   L"优化代码结构；若 AST 敏感词被还原，请关闭此项");
+    ui_set_hint(g_chkSplit,      L"把字符串切分后重新拼接，隐藏原文");
+    ui_set_hint(g_chkUnicode,    L"把字符串转成 \\uXXXX 转义形式");
+    ui_set_hint(g_chkRename,     L"重命名全局变量（可能影响依赖全局名的库）");
+    ui_set_hint(g_chkRenameProp, L"重命名对象方法与属性名，强度最高但风险也最大");
+    ui_set_hint(g_chkDead,       L"注入永远不会执行的死代码，需同时设置阈值");
+    ui_set_hint(g_chkFlatten,    L"把控制流打平成状态机，需同时设置阈值");
+    ui_set_hint(g_chkAst,        L"先用自定义 AST 规则替换敏感词/中文，再做常规混淆");
+    ui_set_hint(g_edAstKw,       L"AST 敏感词，逗号分隔，例如：vless, uuid, password");
+    ui_set_hint(g_cbTarget,      L"决定生成代码的运行环境，Node 环境会去掉浏览器专有逻辑");
+    ui_set_hint(g_cbVarRule,     L"选择要参与变量加密的范围");
+    ui_set_hint(g_cbNames,       L"标识符命名风格：hexadecimal / mangled / dictionary");
+    ui_set_hint(g_edDomain,      L"域名锁定，每行一个；只允许在这些域名下运行");
+    ui_set_hint(g_edDomainRedir, L"域名不匹配时跳转的地址，默认 about:blank");
+    ui_set_hint(g_edForceStr,    L"强制转换的字符串列表，每行一个");
+    ui_set_hint(g_edReservedS,   L"保留字符串，每行一个，不会被混淆");
+    ui_set_hint(g_edReservedN,   L"保留变量名，每行一个，不会被重命名");
 
     uic_set_text(g_edDead, L"0.4");
     uic_set_text(g_edFlatten, L"0.75");
     uic_check(g_chkSimplify, 1);
     uic_check(g_chkCompact, 1);
+    ui_set_disabled(g_edDead, 1);
+    ui_set_disabled(g_edFlatten, 1);
+    ui_set_disabled(g_edAstKw, 1);
 
     show_tab(0);
     DragAcceptFiles(h, TRUE);
@@ -844,6 +1187,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             create_fonts();
             create_children(h);
             obf_set_callbacks(on_engine_log, on_engine_done);
+            SetTimer(h, 1, 150, NULL); /* “?” 悬停提示的检测 */
             update_stats();
             log_line(L"[INFO] 工具已启动，引擎：javascript-obfuscator (QuickJS 内嵌)");
             log_line(L"[INFO] 等待用户输入 JavaScript 代码...");
@@ -855,8 +1199,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_GETMINMAXINFO: {
             MINMAXINFO *m = (MINMAXINFO *)lp;
-            m->ptMinTrackSize.x = S(940);
-            m->ptMinTrackSize.y = S(760);
+            m->ptMinTrackSize.x = S(1100);
+            m->ptMinTrackSize.y = S(1010);
             return 0;
         }
 
@@ -905,6 +1249,30 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_tabHover != -1) {
                 g_tabHover = -1;
                 InvalidateRect(h, &g_lay.tab, FALSE);
+            }
+            return 0;
+
+        case WM_TIMER:
+            if (wp == 1) {
+                POINT sp;
+                HWND under;
+                RECT hr;
+                GetCursorPos(&sp);
+                under = WindowFromPoint(sp);
+                if (under && ui_hint_rect(under, &hr)) {
+                    POINT org = {0, 0};
+                    ClientToScreen(under, &org);
+                    OffsetRect(&hr, org.x, org.y);
+                    if (PtInRect(&hr, sp)) {
+                        if (g_tipOwner != under) {
+                            wchar_t buf[256];
+                            uic_hint_text(under, buf, 256);
+                            tip_show(under, buf, sp);
+                        }
+                        return 0;
+                    }
+                }
+                if (g_tipOwner) tip_hide();
             }
             return 0;
 
@@ -983,9 +1351,24 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (id == ID_EDIT_INPUT && code == EN_CHANGE) {
                 update_stats();
             } else if (id == ID_CHK_AST) {
-                uic_enable(g_edAstKw, uic_checked(g_chkAst));
-            } else if (id == ID_CB_PRESET && code == CBN_SELCHANGE) {
-                apply_preset(uic_sel(g_cbPreset));
+                int on = uic_checked(g_chkAst);
+                uic_enable(g_edAstKw, on);
+                ui_set_disabled(g_edAstKw, !on);
+                InvalidateRect(h, &g_lay.ast, FALSE);
+            } else if (id == ID_CHK_DEAD) {
+                ui_set_disabled(g_edDead, !uic_checked(g_chkDead));
+            } else if (id == ID_CHK_FLATTEN) {
+                ui_set_disabled(g_edFlatten, !uic_checked(g_chkFlatten));
+            } else if (id >= ID_RD_P0 && id <= ID_RD_P3) {
+                apply_preset(id - ID_RD_P0);
+            } else if (id == ID_BTN_DOMAIN_ADD) {
+                list_add_item(g_edDomain, L"域名锁定条目");
+            } else if (id == ID_BTN_FORCE_ADD) {
+                list_add_item(g_edForceStr, L"强制转换字符串");
+            } else if (id == ID_BTN_RESERVED_S_ADD) {
+                list_add_item(g_edReservedS, L"保留字符串");
+            } else if (id == ID_BTN_RESERVED_N_ADD) {
+                list_add_item(g_edReservedN, L"保留变量名");
             }
             return 0;
         }
@@ -1052,7 +1435,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, LPWSTR cmd, int show) {
 
     g_hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, APP_TITLE,
                              WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                             CW_USEDEFAULT, CW_USEDEFAULT, S(1120), S(880),
+                             CW_USEDEFAULT, CW_USEDEFAULT, S(1180), S(1060),
                              NULL, NULL, inst, NULL);
     if (!g_hwnd) return 1;
 

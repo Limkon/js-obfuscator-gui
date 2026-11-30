@@ -12,6 +12,7 @@
 #define UIC_EDIT     3
 #define UIC_COMBO    4
 #define UIC_LOG      5
+#define UIC_RADIO    6
 
 #define UICM_SETCHECK (WM_APP + 100)
 #define UICM_GETCHECK (WM_APP + 101)
@@ -23,6 +24,8 @@
 #define UICM_GETCURSEL (WM_APP + 107)
 #define UICM_SETITEMS (WM_APP + 108)
 #define UICM_SETTONE  (WM_APP + 109)
+
+/* 单选按钮的状态查询/设置沿用 uic_checked / uic_check */
 
 /* 按钮样式 */
 #define UICBTN_PRIMARY  0x01 /* 绿色主按钮 */
@@ -36,6 +39,14 @@ HWND ui_checkbox(HWND parent, int id, const wchar_t *text);
 HWND ui_edit(HWND parent, int id, int multiline, const wchar_t *cue);
 HWND ui_combo(HWND parent, int id, const wchar_t *const *items, int count);
 HWND ui_log(HWND parent, int id);
+HWND ui_radio(HWND parent, int id, const wchar_t *text);
+/* “?” 帮助气泡：控件文字后画一个小圆圈问号，悬停时由 tooltip 显示 hint */
+void ui_set_hint(HWND h, const wchar_t *hint);
+int ui_hint_rect(HWND h, RECT *out);
+/* 取 “?” 的提示文字 */
+int uic_hint_text(HWND h, wchar_t *out, int cap);
+/* 禁用外观（保持可读但灰掉，用于「阈值」这类依赖开关的输入） */
+void ui_set_disabled(HWND h, int on);
 
 void ui_set_fonts(HFONT fontUi, HFONT fontBold, HFONT fontCode);
 /* 控件底色：放在白色卡片里的控件要设成 CLR_PANEL，否则看着像打了补丁 */

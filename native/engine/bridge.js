@@ -95,14 +95,17 @@
         splitStrings: !!req.splitStrings,
         unicodeEscapeSequence: !!req.unicodeEscapeSequence,
         renameGlobals: !!req.renameGlobals,
+        renameProperties: !!req.renameProperties,
         deadCodeInjection: !!req.deadCodeInjection,
         deadCodeInjectionThreshold: Number(req.deadCodeInjectionThreshold) || 0.4,
         controlFlowFlattening: !!req.controlFlowFlattening,
         controlFlowFlatteningThreshold: Number(req.controlFlowFlatteningThreshold) || 0.75,
         identifierNamesGenerator: cleanNames(req.identifierNamesGenerator),
         domainLock: req.domainLock || [],
+        domainLockRedirectUrl: req.domainLockRedirectUrl || 'about:blank',
         reservedStrings: req.reservedStrings || [],
         reservedNames: req.reservedNames || [],
+        forceTransformStrings: req.forceTransformStrings || [],
         ignoreRequireImports: true
       };
 
