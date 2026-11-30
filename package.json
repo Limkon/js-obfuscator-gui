@@ -6,10 +6,10 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "pack": "electron-builder --dir",
-    "dist": "electron-builder",
     "build:engine": "node scripts/build-native.mjs",
-    "build:win7": "node scripts/build-native.mjs --build"
+    "build:win7": "node scripts/build-native.mjs --build",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder"
   },
   "build": {
     "appId": "com.local.obfuscator",
